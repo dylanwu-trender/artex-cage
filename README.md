@@ -1,11 +1,13 @@
-# ARTEX Cage
+# AI-Pentest Cage
 
-ARTEX Cage is a Linux tool that runs ARTEX containers behind a configurable
-network boundary. It uses Docker, nftables and conntrack to control outbound
-traffic and provides a browser console for observing and approving destinations.
+AI-Pentest Cage is a Linux tool that runs AI pentest agents (ARTEX, Cairn) behind
+a configurable network boundary. Every tool runs on its own subnet and is isolated
+from the others. It uses Docker, nftables and conntrack to control outbound
+traffic and provides a browser console for observing and approving destinations,
+labelled by the tool that made each request.
 A dedicated machine or VM is recommended.
 
-Use ARTEX only against systems you own or are explicitly authorized to test.
+Use these tools only against systems you own or are explicitly authorized to test.
 
 > **Reboot warning:** Docker can restart containers before the cage restores its
 > firewall rules. Reboot startup is not currently a fail-closed boundary.
@@ -21,6 +23,9 @@ Use ARTEX only against systems you own or are explicitly authorized to test.
 - [Egress console](#egress-console)
 - [Model servers and DNS](#model-servers-and-dns)
 - [Lab targets](#lab-targets)
+- [Cairn](#cairn)
+- [Strix](#strix)
+- [Adding another tool](#adding-another-tool)
 - [Operations](#operations)
 - [Security limitations](#security-limitations)
 
@@ -79,15 +84,16 @@ Existing `.env` files are preserved.
 
 | Command | Effect |
 | --- | --- |
-| `sudo ./install.sh` or `sudo ./install.sh --up` | Install prerequisites and the cage, then build and start ARTEX. |
-| `sudo ./install.sh --no-up` | Install prerequisites and the cage without building or starting ARTEX. |
+| `sudo ./install.sh` or `sudo ./install.sh --up` | Install prerequisites and the cage, then build and start the selected tools. Interactive runs ask which tools; non-interactive runs use `COMPOSE_PROFILES` in `.env` (ARTEX by default). |
+| `sudo ./install.sh --artex --cairn` (or `--tools artex,cairn`) | Select tools. Added to those already enabled; the choice is saved as `COMPOSE_PROFILES` in `.env`. |
+| `sudo ./install.sh --no-up` | Install prerequisites and the cage without building or starting anything. |
 | `sudo ./install.sh --allow-model [HOST:PORT]` | Authorize a private model-list endpoint and recreate ARTEX; prompts if omitted. The egress daemon must be running. |
 | `sudo ./install.sh --uninstall` | Remove the daemon, state and event log, and attempt to remove firewall tables. Configuration, containers and volumes remain. |
 | `./install.sh --help` | Show the options. |
 
 **Before uninstalling, run `docker compose down`.** Uninstalling removes the
-cage but does not stop the containers. It keeps `/etc/artex-lab` and the project
-directory, but removes `/var/lib/artex-egress`.
+cage but does not stop the containers. It keeps `/etc/pentest-cage` and the project
+directory, but removes `/var/lib/cage-egress`.
 
 ### First-time setup
 
@@ -118,9 +124,9 @@ egress.
   DNS settings and mounts. The installer uses it automatically; edit it to add
   lab targets or adjust container settings.
 - [egress/config.example.json](egress/config.example.json) supplies the initial
-  egress daemon settings. The installer copies it to `/etc/artex-lab/egress.json`
+  egress daemon settings. The installer copies it to   `/etc/pentest-cage/egress.json`
   only if that file does not exist. To change an existing installation, edit
-  that file and restart the daemon with `sudo systemctl restart artex-egressd`.
+    that file and restart the daemon with `sudo systemctl restart cage-egressd`.
   Network subnets and bridge names must match the Compose configuration.
 - [tests/test_install.py](tests/test_install.py) contains installer regression
   tests. It is not needed to run the cage, but is useful when changing the
@@ -150,7 +156,7 @@ against the rules and attempts to flush matching conntrack entries.
 The **kill switch** places drops ahead of established-connection rules, covering
 the cage and lab networks, and attempts to flush their conntrack entries and
 pause their containers. Releasing it resumes containers it paused. Pausing can
-be disabled with `killswitch_pause` in `/etc/artex-lab/egress.json`; see the DNS
+be disabled with `killswitch_pause` in `/etc/pentest-cage/egress.json`; see the DNS
 and reboot limitations below.
 
 ## Model servers and DNS
@@ -196,21 +202,83 @@ Add authorized targets to the internal `lab` network in
 Start it with `docker compose up -d juice-shop`. The lab network has no external
 gateway; ARTEX can reach its targets without an approval.
 
+## Cairn
+
+[Cairn](https://github.com/oritera/Cairn) runs as a separate tool on its own
+`cairn` network (`cairn0`, `172.30.30.0/24`). The installer asks which Cairn
+repository to build from (Enter keeps the upstream default; append `#branch` to
+pick a ref) and stores a custom choice as `CAIRN_REPO` in `.env`. The firewall treats it like the
+ARTEX network (deny by default, approve destinations in the console) and
+additionally drops all traffic between it and ARTEX, PostgreSQL and the lab. It
+uses no Docker socket: Cairn's local mode runs the Pi worker CLI inside the
+container, so the container is the sandbox.
+
+Docker builds it directly from the upstream repository; there is nothing to
+clone. Select it with `sudo ./install.sh --cairn` (or answer yes to the prompt).
+The installer asks for the model endpoint and model id, writes them to `.env`
+(`CAIRN_LLM_BASE_URL`, `CAIRN_LLM_MODEL`, optional `CAIRN_LLM_API_KEY`), and
+starts it.
+
+Open the Cairn UI on `http://127.0.0.1:8000`, then approve the model server and
+any target in the egress console. Approvals are per destination, not per source:
+a destination approved for Cairn is also open to ARTEX, although the console
+shows which tool asked. Cairn has no lab network. The kill switch freezes it too.
+
+## Strix
+
+[Strix](https://github.com/usestrix/strix) creates its pentest sandbox through a
+Docker API, so it cannot run without one. Instead of exposing the host's Docker
+socket, the cage gives it a private Docker-in-Docker daemon (`strix-dind`) on its
+own `strix` network (`strix0`, `172.30.40.0/24`). The Strix CLI container shares
+that daemon's network namespace, so Strix, the daemon and every sandbox it starts
+leave the cage from one address and are covered by the same deny-by-default
+rules, isolated from the other tools and the lab. Console entries are labelled
+`strix`.
+
+Select it with `sudo ./install.sh --strix`. The installer asks for the model
+endpoint, model id and API key (written as `STRIX_LLM`, `STRIX_LLM_API_BASE`,
+`STRIX_LLM_API_KEY`). Then approve the model server and `ghcr.io:443` (the
+sandbox image is pulled inside the private daemon on first use) in the console, and
+run a scan:
+
+```bash
+docker compose exec strix strix --target https://target.example -n
+```
+
+Results are written to `data-strix/`.
+
+**Trade-off:** Docker-in-Docker needs a privileged container. Network egress is
+still controlled, but the `strix-dind` container itself is a weaker boundary than
+the other tools (which drop all capabilities). Run Strix only on a dedicated VM
+and treat a compromise of that container as a compromise of the host.
+
+## Adding another tool
+
+Each tool gets its own network, bridge and compose profile. Add a network and a
+profile-tagged service to `docker-compose.yml`, add an entry under `tools` in
+`/etc/pentest-cage/egress.json` (`subnet`, `bridge`, `lab`), and restart
+`cage-egressd`. Tool names then appear as badges in the console.
+
 ## Operations
 
 ```bash
 docker compose ps                        # container status
 docker compose logs -f artex             # ARTEX logs
-sudo systemctl status artex-egressd      # daemon status
-sudo journalctl -u artex-egressd -f      # daemon logs
-sudo nft list table inet artex_egress    # active firewall rules
-sudo nft list table bridge artex_egress  # kill-switch bridge rules
+sudo systemctl status cage-egressd       # daemon status
+sudo journalctl -u cage-egressd -f       # daemon logs
+sudo nft list table inet cage_egress     # active firewall rules
+sudo nft list table bridge cage_egress   # kill-switch bridge rules
 ```
 
-Rules and kill-switch state are stored in `/var/lib/artex-egress/state.json`;
-the audit log is `/var/lib/artex-egress/events.jsonl`. Stopping the daemon leaves
+Rules and kill-switch state are stored in `/var/lib/cage-egress/state.json`;
+the audit log is `/var/lib/cage-egress/events.jsonl`. Stopping the daemon leaves
 its firewall tables in place. After updating this project, run
 `sudo ./install.sh --no-up` to install the new daemon and service unit.
+
+Installs from before the rename (`artex-lab`, `artex-egressd`) are migrated
+automatically the next time you run `sudo ./install.sh`: config, rules and
+audit log move across, the old daemon and firewall table are removed, and the
+compose volumes are copied to the new `pentest-cage` project.
 
 ## Security limitations
 

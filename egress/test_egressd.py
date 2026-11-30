@@ -73,6 +73,55 @@ class KillSwitchTests(unittest.TestCase):
         self.assertTrue(any("kill_fwd meta ibrname" in line for line in rules))
         self.assertTrue(any("kill_out oifname @cage_bridges counter drop" in line for line in rules))
 
+    def test_tools_are_isolated_from_each_other_and_the_lab(self):
+        rules = self.app.nft.render(self.app.cfg, [], False)
+        self.assertEqual(self.app.cfg["sources"], ["172.30.10.0/24", "172.30.30.0/24", "172.30.40.0/24"])
+        self.assertEqual(self.app.cfg["bridges"], ["artex0", "cairn0", "strix0"])
+        first_drop = next(i for i, line in enumerate(rules)
+                          if "out_chain ip saddr @srcs ip daddr @srcs counter drop" in line)
+        for name in ("artex", "cairn", "strix"):
+            accept = next(i for i, line in enumerate(rules)
+                          if "ip saddr @t_%s ip daddr @t_%s accept" % (name, name) in line)
+            self.assertLess(accept, first_drop)
+        self.assertTrue(any("saddr @t_artex ip daddr @labs accept" in line for line in rules))
+        self.assertFalse(any("@t_cairn ip daddr @labs accept" in line for line in rules))
+        self.assertFalse(any("@labs ip daddr @t_cairn accept" in line for line in rules))
+        for match in ("ip saddr @srcs ip daddr @labs", "ip saddr @labs ip daddr @srcs"):
+            self.assertTrue(any("out_chain %s counter drop" % match in line for line in rules))
+
+    def test_denials_are_attributed_to_the_tool(self):
+        self.assertEqual(self.app.tool_of("172.30.10.2"), "artex")
+        self.assertEqual(self.app.tool_of("172.30.30.2"), "cairn")
+        self.assertEqual(self.app.tool_of("8.8.8.8"), "")
+        self.app.on_denied("deny", "172.30.30.2", "203.0.113.9", 443, "tcp")
+        self.app.on_denied("deny", "172.30.10.2", "203.0.113.9", 443, "tcp")
+        pending = next(iter(self.app.state.pending.values()))
+        self.assertEqual(sorted(pending["tools"]), ["artex", "cairn"])
+        self.assertEqual([e["tool"] for e in self.app.state.events if e["kind"] == "deny"],
+                         ["cairn", "artex"])
+
+    def test_old_config_keeps_its_artex_network(self):
+        path = os.path.join(self.tmp.name, "old.json")
+        with open(path, "w") as fh:
+            json.dump({"sources": ["10.9.0.0/24"], "bridges": ["old0"]}, fh)
+        cfg = egressd.load_config(path)
+        self.assertEqual(cfg["tools"]["artex"]["subnet"], "10.9.0.0/24")
+        self.assertEqual(cfg["tools"]["artex"]["bridge"], "old0")
+        self.assertIn("cairn", cfg["tools"])
+
+    def test_rule_note_can_be_edited_and_all_rules_cleared(self):
+        self.app.reconcile = lambda: True
+        self.app._flush = lambda *a: {"flows": 2}
+        rule = self.app.allow("203.0.113.9", 443, "tcp")
+        self.assertEqual(self.app.set_note(rule["id"], " api.example.com ")["note"], "api.example.com")
+        self.assertEqual(self.app.state.rules[0]["note"], "api.example.com")
+        self.assertIsNone(self.app.set_note("missing", "x"))
+        self.app.block("203.0.113.10", 80, "tcp")
+        self.assertEqual(self.app.clear_rules(), 2)
+        self.assertEqual(self.app.state.rules, [])
+        self.assertEqual(self.app.state.events[-1]["kind"], "rules_cleared")
+        self.assertEqual(self.app.clear_rules(), 0)
+
     def test_dns_without_explicit_upstream_reports_failure_after_firewall(self):
         container = {
             "Name": "/artex",

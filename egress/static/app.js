@@ -18,6 +18,16 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
 ));
 
+const TOOL_HUES = { artex: 200, cairn: 32, strix: 150 };
+
+function toolBadge(name) {
+  let hue = TOOL_HUES[name];
+  if (hue === undefined) {
+    hue = [...String(name)].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
+  }
+  return `<span class="tool" style="--h:${hue}">${esc(name)}</span>`;
+}
+
 function fmtBytes(n) {
   if (!n) return '0';
   const u = ['B', 'K', 'M', 'G'];
@@ -80,11 +90,14 @@ function renderStatus(s) {
 
   const chips = [];
   chips.push(`<span class="chip ${st.ok ? 'on' : ''}">${st.ok ? 'enforcing' : 'error'}</span>`);
-  chips.push(`<span class="chip">src <b>${esc(st.sources.join(', '))}</b></span>`);
+  (st.tools || []).forEach((t) => {
+    chips.push(`<span class="chip">${toolBadge(t.name)} <b>${esc(t.subnet)}</b></span>`);
+  });
   chips.push(`<span class="chip">lab <b>${esc(st.labs.join(', ') || '—')}</b></span>`);
+  const ct = s.container_tools || {};
   const names = Object.values(s.containers || {});
   if (names.length) {
-    chips.push(`<span class="chip">${names.map((n) => `<b>${esc(n)}</b>`).join(' ')}</span>`);
+    chips.push(`<span class="chip">${names.map((n) => `${ct[n] ? toolBadge(ct[n]) + ' ' : ''}<b>${esc(n)}</b>`).join(' ')}</span>`);
   }
   $('meta').innerHTML = chips.join('');
 
@@ -116,10 +129,12 @@ function renderPending(list) {
   box.innerHTML = list.map((p) => {
     const port = p.port ? `:${p.port}` : '';
     const srcs = p.sources.join(', ');
+    const tools = (p.tools || []).map(toolBadge).join(' ');
     return `<div class="card" data-key="${esc(p.key)}">
       <div class="card-top">
         <span class="ip">${esc(p.dst)}</span><span class="port">${esc(port)}</span>
         <span class="pill ${esc(p.proto)}">${esc(p.proto)}</span>
+        ${tools}
       </div>
       <div class="card-sub" title="first seen ${esc(p.first_seen)}">${p.count} attempt${p.count === 1 ? '' : 's'} · from ${esc(srcs || '—')} · ${hhmmss(p.last_seen)}</div>
       <div class="card-actions">
@@ -134,13 +149,13 @@ function renderPending(list) {
 }
 
 function renderConnections(list, force) {
-  const sig = JSON.stringify(list.map((c) => [c.src, c.dst, c.dport, c.proto, c.state, c.bytes, c.packets]));
+  const sig = JSON.stringify(list.map((c) => [c.src, c.dst, c.dport, c.proto, c.state, c.bytes, c.packets, c.tool]));
   if (!force && sig === lastSig.conns) return;
   lastSig.conns = sig;
 
   const rows = list.filter((c) => {
     if (!connFilter) return true;
-    const hay = `${c.dst} ${c.dport} ${c.proto} ${c.state} ${c.container || ''}`.toLowerCase();
+    const hay = `${c.dst} ${c.dport} ${c.proto} ${c.state} ${c.container || ''} ${c.tool || ''}`.toLowerCase();
     return hay.includes(connFilter);
   });
 
@@ -148,11 +163,12 @@ function renderConnections(list, force) {
   const body = $('connBody');
 
   if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="6" class="empty">${list.length ? 'No match.' : 'No live connections.'}</td></tr>`;
+    body.innerHTML = `<tr><td colspan="7" class="empty">${list.length ? 'No match.' : 'No live connections.'}</td></tr>`;
     return;
   }
 
   body.innerHTML = rows.map((c, i) => `<tr>
+    <td>${c.tool ? toolBadge(c.tool) : '—'}</td>
     <td class="dst">${esc(c.dst)}<span class="port">:${esc(c.dport)}</span></td>
     <td><span class="pill ${esc(c.proto)}">${esc(c.proto)}</span></td>
     <td><span class="st ${c.state === 'UNREPLIED' ? 'unrep' : ''}">${esc(c.state || '—')}</span></td>
@@ -182,7 +198,7 @@ function renderRules(list) {
     <span class="dest">${esc(r.dst)}${r.port ? ':' + esc(r.port) : ''}</span>
     <span class="pill ${esc(r.proto)}">${esc(r.proto)}</span>
     ${r.expires ? `<span class="exp">${rel(r.expires)}</span>` : ''}
-    <span class="note" title="${esc(r.note)}">${esc(r.note || '')}</span>
+    <span class="note" data-note="${esc(r.id)}" title="Click to edit the note (e.g. a hostname)">${esc(r.note || '') || '<i>+ note</i>'}</span>
     <button class="x" data-del="${esc(r.id)}" title="Remove rule">×</button>
   </div>`).join('');
 }
@@ -191,6 +207,7 @@ const KIND_LABEL = {
   deny: 'DENY', host_denied: 'HOST', allow: 'ALLOW', block: 'BLOCK',
   unblock: 'REMOVE', expire: 'EXPIRE', killswitch_on: 'KILL', killswitch_off: 'RELEASE',
   killswitch_dns_error: 'ERROR', kill_drop: 'KILLED', conntrack_kill: 'DROP',
+  note: 'NOTE', rules_cleared: 'CLEARED',
 };
 
 const flowsCut = (ev) => (ev.flows ? ` — ${ev.flows} live flow${ev.flows === 1 ? '' : 's'} dropped` : '');
@@ -209,6 +226,10 @@ function describe(ev) {
       return ev.dst
         ? `time-limited rule expired: <b>${esc(ev.dst)}${ev.port ? ':' + esc(ev.port) : ''}</b> ${esc(ev.proto)}${flowsCut(ev)}`
         : `time-limited rule expired`;
+    case 'note':
+      return `note on <b>${esc(ev.dst)}${ev.port ? ':' + esc(ev.port) : ''}</b> ${esc(ev.proto)}: ${esc(ev.note || '(cleared)')}`;
+    case 'rules_cleared':
+      return `all ${esc(ev.count)} rules deleted${flowsCut(ev)}`;
     case 'killswitch_on': {
       const bits = [];
       if (ev.flows) bits.push(`${ev.flows} flow${ev.flows === 1 ? '' : 's'} cleared`);
@@ -222,7 +243,7 @@ function describe(ev) {
     case 'conntrack_kill':
       return `${esc(ev.dst || '')}${ev.dport ? ':' + esc(ev.dport) : ''} connection ${ev.ok ? 'killed' : 'kill failed'}`;
     default:
-      return `<b>${esc(ev.src || '?')}</b> → ${esc(ev.dst)}${ev.port ? ':' + esc(ev.port) : ''} ${esc(ev.proto)}`;
+      return `${ev.tool ? toolBadge(ev.tool) + ' ' : ''}<b>${esc(ev.src || '?')}</b> → ${esc(ev.dst)}${ev.port ? ':' + esc(ev.port) : ''} ${esc(ev.proto)}`;
   }
 }
 
@@ -321,6 +342,19 @@ $('connBody').addEventListener('click', async (ev) => {
 });
 
 $('rulesList').addEventListener('click', async (ev) => {
+  const noteEl = ev.target.closest('[data-note]');
+  if (noteEl) {
+    const rule = (snap?.rules || []).find((r) => r.id === noteEl.dataset.note);
+    const next = prompt('Note / hostname hint for ' + (rule ? rule.dst : 'this rule'), rule?.note || '');
+    if (next === null) return;
+    try {
+      await api('/api/rule/note', { id: noteEl.dataset.note, note: next });
+      await refresh();
+    } catch (err) {
+      toast(err.message, true);
+    }
+    return;
+  }
   const btn = ev.target.closest('button[data-del]');
   if (!btn) return;
   btn.disabled = true;
@@ -333,9 +367,22 @@ $('rulesList').addEventListener('click', async (ev) => {
   }
 });
 
+$('clearRulesBtn').addEventListener('click', async () => {
+  const n = snap?.rules?.length || 0;
+  if (!n) { toast('No rules to delete'); return; }
+  if (!confirm(`Delete all ${n} rules? Open connections held by allow rules are cut and the cage closes completely.`)) return;
+  try {
+    const res = await api('/api/rules/clear', {});
+    toast(`${res.removed} rules removed`);
+    await refresh();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
 $('killBtn').addEventListener('click', async () => {
   const on = !(snap?.status?.killswitch);
-  if (on && !confirm('Drop every packet to and from the ARTEX and lab networks (including established connections) and freeze the cage containers?')) return;
+  if (on && !confirm('Drop every packet to and from the tool and lab networks (including established connections) and freeze the cage containers?')) return;
   try {
     await api('/api/killswitch', { on });
     toast(on ? 'Kill switch engaged' : 'Kill switch released');

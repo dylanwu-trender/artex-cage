@@ -1,12 +1,12 @@
 [Unit]
-Description=ARTEX egress control (nftables cage + traffic console)
-Documentation=file:/opt/artex-egress/egressd.py
+Description=AI-Pentest Cage egress control (nftables cage + traffic console)
+Documentation=file:/opt/cage-egress/egressd.py
 After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /opt/artex-egress/egressd.py --config /etc/artex-lab/egress.json
+ExecStart=/usr/bin/python3 /opt/cage-egress/egressd.py --config /etc/pentest-cage/egress.json
 Restart=always
 RestartSec=3
 TimeoutStopSec=10s
@@ -27,7 +27,7 @@ RestrictRealtime=yes
 RestrictNamespaces=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
-ReadWritePaths=/var/lib/artex-egress /run/log
+ReadWritePaths=/var/lib/cage-egress /run/log
 
 [Install]
 WantedBy=multi-user.target

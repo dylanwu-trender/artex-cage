@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-artex-egressd — kernel-level egress control and live traffic console for ARTEX.
+cage-egressd — kernel-level egress control and live traffic console for the
+AI-Pentest Cage (ARTEX, Cairn, Strix and any further tool, each on its own network).
 
 How the cage works
 ------------------
-* nftables owns every decision. One `inet` table (`artex_egress`) hooks the
+* nftables owns every decision. One `inet` table (`cage_egress`) hooks the
   forward path at priority -10, i.e. before Docker's own chains, and drops
-  anything leaving the ARTEX subnet that is not explicitly allowed. A second
+  anything leaving a tool subnet that is not explicitly allowed. A second
   chain on the input hook blocks container -> host traffic, so an agent inside
   the container can never reach this console and approve itself.
 * Denied packets are logged by the kernel. This daemon tails the kernel log,
@@ -54,8 +55,14 @@ from urllib.parse import urlparse
 DEFAULTS = {
     "listen": "127.0.0.1",
     "port": 9099,
-    "sources": ["172.30.10.0/24"],
-    "bridges": ["artex0"],
+    # One dedicated network per tool. Every tool's subnet is egress-controlled
+    # (deny by default) and isolated from every other tool and from the lab.
+    # "lab": true additionally lets the tool reach the lab network.
+    "tools": {
+        "artex": {"subnet": "172.30.10.0/24", "bridge": "artex0", "lab": True},
+        "cairn": {"subnet": "172.30.30.0/24", "bridge": "cairn0", "lab": False},
+        "strix": {"subnet": "172.30.40.0/24", "bridge": "strix0", "lab": False},
+    },
     "lab_subnets": ["172.30.20.0/24"],
     "lab_bridges": ["lab0"],
     # Freeze the cage containers while the kill switch is on.
@@ -63,10 +70,10 @@ DEFAULTS = {
     # Destinations that are always allowed, no approval needed. Keep this empty
     # if you want to approve absolutely everything by hand.
     "auto_allow": [],
-    "token_file": "/etc/artex-lab/ui-token",
-    "state_file": "/var/lib/artex-egress/state.json",
-    "events_file": "/var/lib/artex-egress/events.jsonl",
-    "table": "artex_egress",
+    "token_file": "/etc/pentest-cage/ui-token",
+    "state_file": "/var/lib/cage-egress/state.json",
+    "events_file": "/var/lib/cage-egress/events.jsonl",
+    "table": "cage_egress",
 }
 
 PROTOS = ("tcp", "udp", "icmp")
@@ -174,6 +181,11 @@ class Nft:
         for net in cfg["sources"]:
             out.append("add element inet %s srcs { %s }" % (t, net))
 
+        tools = cfg["tools"]
+        for name, tool in tools.items():
+            out += self._set("t_" + name, "ipv4_addr", True)
+            out.append("add element inet %s t_%s { %s }" % (t, name, tool["subnet"]))
+
         out += self._set("labs", "ipv4_addr", True)
         for net in cfg["lab_subnets"]:
             out.append("add element inet %s labs { %s }" % (t, net))
@@ -215,18 +227,26 @@ class Nft:
             # Ahead of everything else and in both directions, for the cage and
             # the lab: a kill switch that lets a lab target keep a reverse shell,
             # or lets the host keep its UI session, is not a kill switch.
-            out.append('add rule inet %s out_chain ip saddr @srcs limit rate 60/minute burst 30 packets log prefix "ARTEX-KILL " level info' % t)
+            out.append('add rule inet %s out_chain ip saddr @srcs limit rate 60/minute burst 30 packets log prefix "CAGE-KILL " level info' % t)
             for match in ("ip saddr @srcs", "ip daddr @srcs", "ip saddr @labs", "ip daddr @labs",
                           "iifname @cage_bridges", "oifname @cage_bridges"):
                 out.append("add rule inet %s out_chain %s counter drop" % (t, match))
 
-        # Inside the cage (artex <-> postgres). Only visible here when Docker
-        # has br_netfilter on; without this the database link would be dropped.
-        out.append("add rule inet %s out_chain ip saddr @srcs ip daddr @srcs accept" % t)
-        out.append("add rule inet %s out_chain ip saddr @srcs ip daddr @labs accept" % t)
-        # Reverse shells: a lab target may call back into the ARTEX container.
-        # The lab has no route anywhere else, so this widens nothing external.
-        out.append("add rule inet %s out_chain ip saddr @labs ip daddr @srcs accept" % t)
+        # Inside one tool's network (e.g. artex <-> postgres). Only visible here
+        # when Docker has br_netfilter on; without this the database link would
+        # be dropped. Tools never get an accept towards each other.
+        for name, tool in tools.items():
+            out.append("add rule inet %s out_chain ip saddr @t_%s ip daddr @t_%s accept" % (t, name, name))
+            if tool.get("lab"):
+                out.append("add rule inet %s out_chain ip saddr @t_%s ip daddr @labs accept" % (t, name))
+                # Reverse shells: a lab target may call back into the tool's
+                # container. The lab has no route anywhere else, so this
+                # widens nothing external.
+                out.append("add rule inet %s out_chain ip saddr @labs ip daddr @t_%s accept" % (t, name))
+        # Everything else between tools, or between a tool and the lab, is cut.
+        for match in ("ip saddr @srcs ip daddr @srcs", "ip saddr @srcs ip daddr @labs",
+                      "ip saddr @labs ip daddr @srcs"):
+            out.append("add rule inet %s out_chain %s counter drop" % (t, match))
         # Only replies *into* the cage ride on conntrack. Outbound packets are
         # matched against the allow/block sets every time, so deleting a rule
         # cuts a live flow at its next packet, even if conntrack still has it.
@@ -243,7 +263,7 @@ class Nft:
             )
         out.append("add rule inet %s out_chain ip saddr @srcs ip protocol icmp ip daddr @block_icmp counter drop" % t)
         out.append("add rule inet %s out_chain ip saddr @srcs ip protocol icmp ip daddr @allow_icmp counter accept" % t)
-        out.append('add rule inet %s out_chain ip saddr @srcs limit rate 240/minute burst 120 packets log prefix "ARTEX-DENY " level info' % t)
+        out.append('add rule inet %s out_chain ip saddr @srcs limit rate 240/minute burst 120 packets log prefix "CAGE-DENY " level info' % t)
         out.append("add rule inet %s out_chain ip saddr @srcs counter drop" % t)
 
         # --- input chain: container must not talk to the host ------------- #
@@ -254,10 +274,10 @@ class Nft:
         if killswitch:
             # Also cuts established container<->host flows (e.g. a lab target
             # holding a reverse shell into the container).
-            out.append('add rule inet %s in_chain iifname @cage_bridges limit rate 60/minute burst 30 packets log prefix "ARTEX-KILL-IN " level info' % t)
+            out.append('add rule inet %s in_chain iifname @cage_bridges limit rate 60/minute burst 30 packets log prefix "CAGE-KILL-IN " level info' % t)
             out.append("add rule inet %s in_chain iifname @cage_bridges counter drop" % t)
         out.append("add rule inet %s in_chain iifname @bridges ct state established,related accept" % t)
-        out.append('add rule inet %s in_chain iifname @bridges limit rate 120/minute burst 60 packets log prefix "ARTEX-IN-DENY " level info' % t)
+        out.append('add rule inet %s in_chain iifname @bridges limit rate 120/minute burst 60 packets log prefix "CAGE-IN-DENY " level info' % t)
         out.append("add rule inet %s in_chain iifname @bridges counter drop" % t)
 
         if killswitch:
@@ -366,6 +386,22 @@ class State:
                 return True
             return False
 
+    def set_note(self, rule_id: str, note: str) -> dict | None:
+        with self.lock:
+            rule = next((r for r in self.rules if r["id"] == rule_id), None)
+            if rule is None:
+                return None
+            rule["note"] = note[:200]
+            self.save()
+            return rule
+
+    def drop_all_rules(self) -> list:
+        with self.lock:
+            gone, self.rules = self.rules, []
+            if gone:
+                self.save()
+            return gone
+
     def expire(self) -> list:
         now = utcnow()
         with self.lock:
@@ -386,7 +422,7 @@ class State:
             return gone
 
     # ---- pending ------------------------------------------------------- #
-    def note_denied(self, src, dst, port, proto, kind) -> None:
+    def note_denied(self, src, dst, port, proto, kind, tool="") -> None:
         if proto not in PROTOS:
             return
         key = self._key(dst, port, proto)
@@ -404,12 +440,15 @@ class State:
                     "last_seen": iso(),
                     "count": 0,
                     "sources": [],
+                    "tools": [],
                 }
                 self.pending[key] = rec
             rec["count"] += 1
             rec["last_seen"] = iso()
             if src and src not in rec["sources"]:
                 rec["sources"].append(src)
+            if tool and tool not in rec.setdefault("tools", []):
+                rec["tools"].append(tool)
 
     def resolve_pending(self, key: str) -> None:
         with self.lock:
@@ -468,13 +507,13 @@ class LogWatcher(threading.Thread):
             time.sleep(2)
 
     def handle(self, line: str) -> None:
-        if "ARTEX-" not in line:
+        if "CAGE-" not in line:
             return
-        if "ARTEX-DENY " in line:
+        if "CAGE-DENY " in line:
             kind = "deny"
-        elif "ARTEX-IN-DENY " in line:
+        elif "CAGE-IN-DENY " in line:
             kind = "in_deny"
-        elif "ARTEX-KILL " in line:
+        elif "CAGE-KILL " in line:
             kind = "kill"
         else:
             return
@@ -646,11 +685,13 @@ def container_map() -> dict:
 
 class App:
     def __init__(self, cfg: dict):
+        cfg = normalize(cfg)
         self.cfg = cfg
         self.state = State(cfg["state_file"])
         self.state.cfg_events = cfg["events_file"]
         self.nft = Nft(cfg["table"])
         self.sources = [n for n in (parse_net(s) for s in cfg["sources"]) if n]
+        self.tool_nets = [(name, parse_net(t["subnet"])) for name, t in cfg["tools"].items()]
         self.labs = [n for n in (parse_net(s) for s in cfg["lab_subnets"]) if n]
         self.auto = [n for n in (parse_net(s) for s in cfg.get("auto_allow", [])) if n]
         self.containers: dict = {}
@@ -713,7 +754,14 @@ class App:
             raise RuntimeError("nftables rejected the ruleset: %s" % self.last_error)
 
     # ---- callbacks ----------------------------------------------------- #
+    def tool_of(self, ip: str) -> str:
+        for name, net in self.tool_nets:
+            if in_any(ip, [net]):
+                return name
+        return ""
+
     def on_denied(self, kind: str, src: str, dst: str, port, proto: str) -> None:
+        tool = self.tool_of(src)
         if in_any(dst, self.labs) or in_any(dst, self.auto):
             return
         if dst.startswith("224.") or dst.startswith("239.") or dst in ("255.255.255.255", "0.0.0.0"):
@@ -725,13 +773,13 @@ class App:
         if kind == "in_deny":
             # container talking to the host: recorded, but there is nothing to
             # approve - the host is never a legitimate target for the agent.
-            self.state.event("host_denied", src=src, dst=dst, port=port, proto=proto)
+            self.state.event("host_denied", src=src, tool=tool, dst=dst, port=port, proto=proto)
             return
         if kind == "kill":
-            self.state.event("kill_drop", src=src, dst=dst, port=port, proto=proto)
+            self.state.event("kill_drop", src=src, tool=tool, dst=dst, port=port, proto=proto)
             return
-        self.state.note_denied(src, dst, port, proto, kind)
-        self.state.event("deny", src=src, dst=dst, port=port, proto=proto)
+        self.state.note_denied(src, dst, port, proto, kind, tool)
+        self.state.event("deny", src=src, tool=tool, dst=dst, port=port, proto=proto)
 
     # ---- actions ------------------------------------------------------- #
     def allow(self, dst, port, proto, ttl=0, note="") -> dict:
@@ -768,6 +816,25 @@ class App:
                 **extra,
             )
         return ok
+
+    def set_note(self, rule_id: str, note: str) -> dict | None:
+        rule = self.state.set_note(rule_id, str(note).strip())
+        if rule:
+            self.state.event("note", id=rule_id, dst=rule["dst"], port=rule["port"],
+                             proto=rule["proto"], note=rule["note"])
+        return rule
+
+    def clear_rules(self) -> int:
+        gone = self.state.drop_all_rules()
+        if not gone:
+            return 0
+        self._require_reconcile()
+        flows = 0
+        for rule in gone:
+            if rule["action"] == "allow":
+                flows += self._flush(rule["dst"], rule["port"], rule["proto"]).get("flows") or 0
+        self.state.event("rules_cleared", count=len(gone), flows=flows)
+        return len(gone)
 
     # ---- kill switch --------------------------------------------------- #
     def _cage_containers(self) -> list[str]:
@@ -903,6 +970,7 @@ class App:
         conns = read_conntrack(self.sources)
         for row in conns:
             row["container"] = self.containers.get(row["src"], "")
+            row["tool"] = self.tool_of(row["src"])
         return {
             "status": {
                 "ok": not self.last_error and not self.dns_error,
@@ -914,12 +982,14 @@ class App:
                 "sources": self.cfg["sources"],
                 "labs": self.cfg["lab_subnets"],
                 "bridges": self.cfg["bridges"],
+                "tools": [{"name": n, **t} for n, t in self.cfg["tools"].items()],
             },
             "pending": pending,
             "connections": conns,
             "rules": rules,
             "events": events,
             "containers": self.containers,
+            "container_tools": {name: self.tool_of(ip) for ip, name in self.containers.items()},
         }
 
 
@@ -932,7 +1002,7 @@ class Handler(BaseHTTPRequestHandler):
     app: App
     token: str
     root: str
-    server_version = "artex-egressd"
+    server_version = "cage-egressd"
 
     # -- plumbing ------------------------------------------------------- #
     def log_message(self, fmt, *args):  # keep the journal quiet
@@ -1034,6 +1104,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/rule/delete":
                 ok = self.app.remove(body["id"])
                 return self._json(200 if ok else 404, {"removed": ok})
+            if path == "/api/rule/note":
+                rule = self.app.set_note(body["id"], body.get("note", ""))
+                return self._json(200 if rule else 404, rule or {"error": "no such rule"})
+            if path == "/api/rules/clear":
+                return self._json(200, {"removed": self.app.clear_rules()})
             if path == "/api/killswitch":
                 self.app.set_killswitch(bool(body.get("on")))
                 return self._json(200, {"killswitch": self.app.state.killswitch})
@@ -1060,18 +1135,44 @@ class Handler(BaseHTTPRequestHandler):
 # --------------------------------------------------------------------------- #
 
 
+def normalize(cfg: dict) -> dict:
+    """Derive sources/bridges from the tools table (idempotent)."""
+    cfg = dict(cfg)
+    tools = {}
+    for name, tool in cfg["tools"].items():
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,15}", name):
+            raise ValueError("invalid tool name %r (use a-z, 0-9, _)" % name)
+        if not parse_net(tool.get("subnet", "")) or not tool.get("bridge"):
+            raise ValueError("tool %r needs a valid subnet and a bridge" % name)
+        tools[name] = dict(tool)
+    cfg["tools"] = tools
+    cfg["sources"] = [t["subnet"] for t in tools.values()]
+    cfg["bridges"] = [t["bridge"] for t in tools.values()]
+    return cfg
+
+
 def load_config(path: str) -> dict:
+    raw = load_json(path, {})
     cfg = dict(DEFAULTS)
-    cfg.update(load_json(path, {}))
-    for key in ("sources", "bridges", "lab_subnets", "lab_bridges", "auto_allow"):
+    cfg.update(raw)
+    if not isinstance(cfg.get("tools"), dict) or not cfg["tools"]:
+        cfg["tools"] = dict(DEFAULTS["tools"])
+    # Configs from before per-tool networks: carry the old ARTEX network over.
+    if "tools" not in raw and raw.get("sources") and raw.get("bridges"):
+        cfg["tools"] = {k: dict(v) for k, v in DEFAULTS["tools"].items()}
+        cfg["tools"]["artex"].update(subnet=raw["sources"][0], bridge=raw["bridges"][0])
+    # A tool shipped after the config was written stays isolated without edits.
+    for name, tool in DEFAULTS["tools"].items():
+        cfg["tools"].setdefault(name, dict(tool))
+    for key in ("lab_subnets", "lab_bridges", "auto_allow"):
         if not isinstance(cfg.get(key), list):
             cfg[key] = list(DEFAULTS[key])
-    return cfg
+    return normalize(cfg)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="ARTEX egress control daemon")
-    ap.add_argument("-c", "--config", default="/etc/artex-lab/egress.json")
+    ap.add_argument("-c", "--config", default="/etc/pentest-cage/egress.json")
     ap.add_argument("--print-ruleset", action="store_true", help="print the nftables rules and exit")
     ap.add_argument("--apply", action="store_true", help="apply rules once and exit")
     ap.add_argument("--teardown", action="store_true", help="remove the nftables table and exit")

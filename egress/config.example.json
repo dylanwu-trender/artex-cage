@@ -2,8 +2,11 @@
   "listen": "127.0.0.1",
   "port": 9099,
 
-  "sources": ["172.30.10.0/24"],
-  "bridges": ["artex0"],
+  "tools": {
+    "artex": {"subnet": "172.30.10.0/24", "bridge": "artex0", "lab": true},
+    "cairn": {"subnet": "172.30.30.0/24", "bridge": "cairn0", "lab": false},
+    "strix": {"subnet": "172.30.40.0/24", "bridge": "strix0", "lab": false}
+  },
 
   "lab_subnets": ["172.30.20.0/24"],
   "lab_bridges": ["lab0"],
@@ -12,8 +15,8 @@
 
   "auto_allow": [],
 
-  "token_file": "/etc/artex-lab/ui-token",
-  "state_file": "/var/lib/artex-egress/state.json",
-  "events_file": "/var/lib/artex-egress/events.jsonl",
-  "table": "artex_egress"
+  "token_file": "/etc/pentest-cage/ui-token",
+  "state_file": "/var/lib/cage-egress/state.json",
+  "events_file": "/var/lib/cage-egress/events.jsonl",
+  "table": "cage_egress"
 }

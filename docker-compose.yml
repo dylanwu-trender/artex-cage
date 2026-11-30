@@ -1,21 +1,25 @@
-# ARTEX in a cage.
+# AI-Pentest Cage.
 #
-#   egress network (172.30.10.0/24, bridge "artex0")
-#       postgres, artex  ->  the only way out. Every packet is dropped unless
-#                            the operator approved that destination in the
-#                            egress console (http://127.0.0.1:9099).
-#   lab network    (172.30.20.0/24, bridge "lab0", internal)
-#       artex + whatever deliberately vulnerable targets you add. No gateway,
-#       so a target can never reach the internet or the model server.
+# Every tool gets its own network and its own profile; ./install.sh picks the
+# tools and writes COMPOSE_PROFILES into .env. The egress daemon denies every
+# packet leaving a tool network unless the operator approved that destination
+# in the egress console (http://127.0.0.1:9099), and drops all traffic between
+# tool networks.
 #
-# artex talks to both, so it can attack the lab without any approval, and needs
-# one click per internet destination.
+#   artex  (172.30.10.0/24, bridge "artex0")   postgres, artex
+#   cairn  (172.30.30.0/24, bridge "cairn0")   cairn
+#   lab    (172.30.20.0/24, bridge "lab0", internal)
+#       deliberately vulnerable targets you add; reachable from artex only.
+#       No gateway, so a target can never reach the internet or the model server.
+#
+# To add a tool: a network + subnet + bridge here, a profile on its services,
+# and an entry in "tools" in egress/config.example.json.
 
-name: artex-lab
+name: pentest-cage
 
 networks:
   egress:
-    name: artex-lab-egress
+    name: pentest-cage-egress
     driver: bridge
     enable_ipv6: false
     driver_opts:
@@ -24,7 +28,7 @@ networks:
       config:
         - subnet: 172.30.10.0/24
   lab:
-    name: artex-lab-lab
+    name: pentest-cage-lab
     driver: bridge
     enable_ipv6: false
     internal: true
@@ -33,12 +37,37 @@ networks:
     ipam:
       config:
         - subnet: 172.30.20.0/24
+  # Cairn only (profile "cairn"). Egress-controlled, isolated from every other
+  # tool network and from the lab.
+  cairn:
+    name: pentest-cage-cairn
+    driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: cairn0
+    ipam:
+      config:
+        - subnet: 172.30.30.0/24
+  # Strix only (profile "strix"): its Docker-in-Docker daemon and everything it
+  # spawns. Egress-controlled like the others.
+  strix:
+    name: pentest-cage-strix
+    driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: strix0
+    ipam:
+      config:
+        - subnet: 172.30.40.0/24
 
 volumes:
   pgdata:
+  strix-docker:
+  strix-sock:
 
 services:
   postgres:
+    profiles: ["artex"]
     image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     dns: [1.1.1.1]
     environment:
@@ -63,6 +92,7 @@ services:
     pids_limit: 512
 
   artex:
+    profiles: ["artex"]
     build:
       context: ./ARTEX
       args:
@@ -139,6 +169,118 @@ services:
       nofile:
         soft: 65535
         hard: 65535
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    restart: unless-stopped
+
+  # --- Cairn ---------------------------------------------------------------- #
+  # Built straight from the upstream repo (no manual clone); enabled with
+  # ./install.sh --cairn. Own network, no link to artex/postgres/lab, no Docker
+  # socket. Its workers run inside this container, so the container is the
+  # sandbox.
+  cairn:
+    profiles: ["cairn"]
+    build:
+      context: ./cairn
+      additional_contexts:
+        src: ${CAIRN_REPO:-https://github.com/oritera/Cairn.git#main}
+    image: cairn:local
+    dns: [1.1.1.1]
+    init: true
+    networks: [cairn]
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      TZ: ${TZ:-Europe/Berlin}
+      CAIRN_LLM_BASE_URL: ${CAIRN_LLM_BASE_URL:-}
+      CAIRN_LLM_MODEL: ${CAIRN_LLM_MODEL:-}
+      CAIRN_LLM_API_KEY: ${CAIRN_LLM_API_KEY:-}
+      CAIRN_LLM_CONTEXT_WINDOW: ${CAIRN_LLM_CONTEXT_WINDOW:-32768}
+      CAIRN_MAX_WORKERS: ${CAIRN_MAX_WORKERS:-2}
+    volumes:
+      - ./data-cairn:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -m 3 http://127.0.0.1:8000/ >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    pids_limit: 4096
+    mem_limit: 4g
+    cpus: "2"
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    restart: unless-stopped
+
+  # --- Strix ---------------------------------------------------------------- #
+  # Strix drives a Docker API to create its pentest sandbox, so it gets a
+  # private Docker daemon (Docker-in-Docker) instead of the host's socket. The
+  # daemon listens only on a unix socket shared with the strix container, which
+  # runs in the daemon's network namespace: sandboxes, Strix and the daemon all
+  # leave the cage from the single strix-dind address on the strix network, so
+  # every packet is subject to the egress console and labelled "strix".
+  #
+  # Trade-off: Docker-in-Docker needs a privileged container, which is a weaker
+  # boundary than the other tools' cap_drop ALL. See the README.
+  strix-dind:
+    profiles: ["strix"]
+    image: docker:28-dind
+    privileged: true
+    dns: [1.1.1.1]
+    networks: [strix]
+    environment:
+      DOCKER_TLS_CERTDIR: ""
+    command: ["dockerd", "--host=unix:///shared/docker.sock", "--dns=1.1.1.1"]
+    volumes:
+      - strix-docker:/var/lib/docker
+      - strix-sock:/shared
+    healthcheck:
+      test: ["CMD-SHELL", "docker -H unix:///shared/docker.sock info >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    restart: unless-stopped
+
+  # Run scans with:
+  #   docker compose exec strix strix --target https://example.com -n
+  strix:
+    profiles: ["strix"]
+    build:
+      context: ./strix
+    image: strix:local
+    network_mode: "service:strix-dind"
+    depends_on:
+      strix-dind:
+        condition: service_healthy
+    init: true
+    command: ["sleep", "infinity"]
+    environment:
+      TZ: ${TZ:-Europe/Berlin}
+      DOCKER_HOST: unix:///shared/docker.sock
+      STRIX_LLM: ${STRIX_LLM:-}
+      LLM_API_BASE: ${STRIX_LLM_API_BASE:-}
+      LLM_API_KEY: ${STRIX_LLM_API_KEY:-}
+    volumes:
+      - strix-sock:/shared
+      - ./data-strix:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    pids_limit: 2048
     logging:
       driver: json-file
       options:

@@ -3,6 +3,8 @@
 !/.env.example
 /ARTEX/
 /data/
+/data-cairn/
+/data-strix/
 /keys/
 __pycache__/
 *.py[cod]

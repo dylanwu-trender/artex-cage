@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 #
-# One-shot installer for the ARTEX cage.
+# One-shot installer for the AI-Pentest Cage.
 #
-#   sudo ./install.sh              # install the cage, build + start ARTEX, print the setup token
-#   sudo ./install.sh --no-up      # install the cage only, do not build/start ARTEX
+#   sudo ./install.sh                    # install the cage; asks which tools to set up
+#   sudo ./install.sh --artex --cairn --strix  # select tools (additive to what .env already enables)
+#   sudo ./install.sh --tools artex,cairn,strix
+#   sudo ./install.sh --no-up            # install the cage only, do not build/start anything
 #   sudo ./install.sh --allow-model HOST:PORT  # allow a private model endpoint and recreate ARTEX
 #   sudo ./install.sh --uninstall
 #
+# Tools: artex, cairn, strix. Each runs on its own network and is isolated from the
+# others. Without a tool switch an interactive run asks; a non-interactive run
+# uses what .env enables, or ARTEX alone on a first install.
 # Safe to re-run: config, token and .env are only created when missing.
 
 set -Eeuo pipefail
@@ -22,6 +27,7 @@ info() { printf '\033[36m[*]\033[0m %s\n' "$*"; }
 ok()   { printf '\033[32m[+]\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m[!]\033[0m %s\n' "$*"; }
 die()  { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+section() { printf '\n\033[1m── %s ──\033[0m\n' "$*"; }
 
 # Never die silently: say which command failed and where.
 trap 'rc=$?; printf "\033[31m[x]\033[0m install.sh failed (exit %s) at line %s: %s\n" "$rc" "$LINENO" "$BASH_COMMAND" >&2' ERR
@@ -59,6 +65,31 @@ except ValueError as exc:
     print("Invalid model endpoint: %s" % exc, file=sys.stderr)
     sys.exit(1)
 PY
+}
+
+set_env_var() {
+  local value
+  value="$(printf '%s' "$2" | sed -e 's/[\\|&]/\\&/g')"
+  if grep -Eq "^#? ?$1=" "$LAB_DIR/.env"; then
+    sed -i -E "s|^#? ?$1=.*|$1=$value|" "$LAB_DIR/.env"
+  else
+    printf '%s=%s\n' "$1" "$2" >>"$LAB_DIR/.env"
+  fi
+}
+
+env_value() { sed -n "s/^$1=//p" "$LAB_DIR/.env" 2>/dev/null | tail -n 1; }
+
+ask_yes_no() {   # ask_yes_no "question" default(y|n)
+  local answer
+  while true; do
+    read -r -p "$1 " answer || answer=""
+    case "$answer" in
+      y|Y|yes|YES) return 0 ;;
+      n|N|no|NO) return 1 ;;
+      "") [ "$2" = y ] && return 0 || return 1 ;;
+      *) warn "please answer yes or no" ;;
+    esac
+  done
 }
 
 add_private_model_endpoint() {
@@ -115,14 +146,25 @@ PY
 }
 
 MODE="up"
-case "${1:-}" in
-  ""|--up)     MODE="up" ;;
-  --no-up)     MODE="no-up" ;;
-  --uninstall) MODE="uninstall" ;;
-  --allow-model) MODE="allow-model" ;;
-  -h|--help)   sed -n '3,10p' "$0"; exit 0 ;;
-  *)           die "unknown option: $1 (use --no-up, --allow-model, --uninstall)" ;;
-esac
+TOOLS_ARG=""
+ALLOW_ENDPOINT=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --up)        MODE="up" ;;
+    --no-up)     MODE="no-up" ;;
+    --uninstall) MODE="uninstall" ;;
+    --allow-model)
+      MODE="allow-model"
+      if [ "$#" -gt 1 ] && [ "${2#--}" = "$2" ]; then ALLOW_ENDPOINT="$2"; shift; fi ;;
+    --artex|--cairn|--strix) TOOLS_ARG="$TOOLS_ARG ${1#--}" ;;
+    --tools)
+      [ "$#" -gt 1 ] || die "--tools needs a comma-separated list (e.g. artex,cairn)"
+      TOOLS_ARG="$TOOLS_ARG ${2//,/ }"; shift ;;
+    -h|--help)   sed -n '3,15p' "$0"; exit 0 ;;
+    *)           die "unknown option: $1 (see --help)" ;;
+  esac
+  shift
+done
 
 [ "$(uname -s)" = "Linux" ] || die "Linux only (nftables, conntrack, systemd)"
 [ "$(id -u)" -eq 0 ] || die "run as root (sudo ./install.sh)"
@@ -130,27 +172,29 @@ esac
 # --------------------------------------------------------------------- remove
 if [ "$MODE" = "uninstall" ]; then
   info "stopping and removing the egress daemon"
-  systemctl disable --now artex-egressd.service 2>/dev/null || true
-  rm -f /etc/systemd/system/artex-egressd.service
+  for svc in cage-egressd artex-egressd; do
+    systemctl disable --now "$svc.service" 2>/dev/null || true
+    rm -f "/etc/systemd/system/$svc.service"
+  done
   systemctl daemon-reload
+  /usr/bin/python3 /opt/cage-egress/egressd.py --teardown 2>/dev/null || true
   /usr/bin/python3 /opt/artex-egress/egressd.py --teardown 2>/dev/null || true
-  rm -rf /opt/artex-egress /var/lib/artex-egress
-  ok "daemon removed. /etc/artex-lab and the lab directory were kept."
+  rm -rf /opt/cage-egress /var/lib/cage-egress /opt/artex-egress /var/lib/artex-egress
+  ok "daemon removed. /etc/pentest-cage and the lab directory were kept."
   exit 0
 fi
 
 if [ "$MODE" = "allow-model" ]; then
-  [ "$#" -le 2 ] || die "usage: sudo ./install.sh --allow-model [HOST:PORT or URL]"
   [ -f "$LAB_DIR/.env" ] || die ".env not found; run the installer first"
   command -v python3 >/dev/null || die "python3 not found; run the installer first"
   command -v docker >/dev/null || die "Docker not found"
   docker compose version >/dev/null 2>&1 || die "Docker Compose plugin is unavailable"
-  systemctl is-active --quiet artex-egressd.service \
+  systemctl is-active --quiet cage-egressd.service \
     || die "egress daemon is not running; start it before recreating ARTEX"
-  endpoint="${2:-}"
+  endpoint="$ALLOW_ENDPOINT"
   if [ -z "$endpoint" ]; then
     [ -t 0 ] || die "provide the model endpoint as an argument when running non-interactively"
-    read -r -p "Model server hostname:port or URL: " endpoint || die "no model endpoint entered"
+    read -r -p "ARTEX model provider hostname:port or URL: " endpoint || die "no model endpoint entered"
   fi
   normalized="$(normalize_model_endpoint "$endpoint")" || die "invalid model endpoint"
   model_hostport="${normalized#*$'\n'}"
@@ -278,11 +322,12 @@ ok "prerequisites installed (Docker $engine, Compose $compose)"
 # Byte/packet accounting is what makes the live view useful. The sysctls only
 # exist once nf_conntrack is loaded.
 modprobe nf_conntrack 2>/dev/null || true
-echo nf_conntrack >/etc/modules-load.d/artex-lab.conf
-cat >/etc/sysctl.d/90-artex-lab.conf <<'EOF'
+echo nf_conntrack >/etc/modules-load.d/pentest-cage.conf
+cat >/etc/sysctl.d/90-pentest-cage.conf <<'EOF'
 net.netfilter.nf_conntrack_acct=1
 net.netfilter.nf_conntrack_timestamp=1
 EOF
+rm -f /etc/modules-load.d/artex-lab.conf /etc/sysctl.d/90-artex-lab.conf
 sysctl --system >/dev/null 2>&1 || warn "could not apply sysctl (conntrack counters may stay at 0)"
 
 # ------------------------------------------------------- docker for your user
@@ -295,18 +340,6 @@ if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
   fi
 fi
 
-# ------------------------------------------------------------------- ARTEX src
-if [ ! -d "$LAB_DIR/ARTEX/.git" ]; then
-  if [ -t 0 ]; then
-    read -r -p "ARTEX repository URL [$ARTEX_REPO]: " repo || die "could not read ARTEX repository"
-    ARTEX_REPO="${repo:-$ARTEX_REPO}"
-  fi
-  info "cloning $ARTEX_REPO"
-  git clone --depth 1 -- "$ARTEX_REPO" "$LAB_DIR/ARTEX"
-else
-  ok "ARTEX checkout already present"
-fi
-
 # --------------------------------------------------------------------- .env
 if [ ! -f "$LAB_DIR/.env" ]; then
   cp "$LAB_DIR/.env.example" "$LAB_DIR/.env"
@@ -314,79 +347,323 @@ if [ ! -f "$LAB_DIR/.env" ]; then
   sed -i "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=${pw}|" "$LAB_DIR/.env"
   chmod 600 "$LAB_DIR/.env"
   ok "created .env with a random Postgres password"
+else
+  ok ".env already present"
+fi
+
+# ----------------------------------------------------------- tool selection
+ALL_TOOLS="artex cairn strix"
+TOOLS=""
+has_tool() { case " $TOOLS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+add_tool() { has_tool "$1" || TOOLS="${TOOLS:+$TOOLS }$1"; }
+
+current="$(env_value COMPOSE_PROFILES | tr ',' ' ')"
+if [ -z "$current" ]; then
+  # .env from before tool selection: ARTEX was always on, Cairn when configured
+  current="artex"
+  if [ -n "$(env_value CAIRN_LLM_BASE_URL)" ] && [ -n "$(env_value CAIRN_LLM_MODEL)" ]; then
+    current="artex cairn"
+  fi
+fi
+
+if [ -n "$TOOLS_ARG" ]; then
+  for t in $TOOLS_ARG; do
+    case " $ALL_TOOLS " in *" $t "*) add_tool "$t" ;; *) die "unknown tool: $t (available: $ALL_TOOLS)" ;; esac
+  done
+  for t in $current; do add_tool "$t"; done
+elif [ -t 0 ] && [ "$MODE" != "allow-model" ]; then
+  for t in $ALL_TOOLS; do
+    default=n
+    case " $current " in *" $t "*) default=y ;; esac
+    if ask_yes_no "Set up $t? [$([ "$default" = y ] && echo Y/n || echo y/N)]" "$default"; then add_tool "$t"; fi
+  done
+else
+  for t in $current; do add_tool "$t"; done
+fi
+[ -n "$TOOLS" ] || die "no tool selected (use --artex, --cairn and/or --strix)"
+# canonical order, comma separated, as Compose expects
+SELECTED=""
+for t in $ALL_TOOLS; do has_tool "$t" && SELECTED="${SELECTED:+$SELECTED,}$t"; done
+set_env_var COMPOSE_PROFILES "$SELECTED"
+ok "tools: ${SELECTED//,/, } (each on its own network)"
+
+# ------------------------------------------------------------------- ARTEX src
+if has_tool artex; then
+  if [ ! -d "$LAB_DIR/ARTEX/.git" ]; then
+    if [ -t 0 ]; then
+      section "ARTEX: source repository"
+      read -r -p "ARTEX repository URL [$ARTEX_REPO]: " repo || die "could not read ARTEX repository"
+      ARTEX_REPO="${repo:-$ARTEX_REPO}"
+    fi
+    info "cloning $ARTEX_REPO"
+    git clone --depth 1 -- "$ARTEX_REPO" "$LAB_DIR/ARTEX"
+  else
+    ok "ARTEX checkout already present"
+  fi
+fi
+
+# ------------------------------------------------------------------ Cairn src
+# Cairn is built straight from a git URL (optionally with #branch); the choice
+# lives in .env as CAIRN_REPO and an empty value means the upstream default.
+CAIRN_REPO_DEFAULT="https://github.com/oritera/Cairn.git#main"
+if has_tool cairn && [ -t 0 ]; then
+  section "Cairn: source repository"
+  cur_repo="$(env_value CAIRN_REPO)"
+  read -r -p "Cairn repository URL, optionally with #branch [${cur_repo:-$CAIRN_REPO_DEFAULT}]: " repo \
+    || die "could not read Cairn repository"
+  if [ -n "$repo" ]; then
+    [[ "$repo" =~ ^(https?|git|ssh)://[^[:space:]]+$ || "$repo" =~ ^git@[^[:space:]]+$ ]] \
+      || die "invalid Cairn repository URL: $repo"
+    set_env_var CAIRN_REPO "$repo"
+  fi
+fi
+if has_tool cairn; then
+  cairn_src="$(env_value CAIRN_REPO)"
+  info "Cairn source: ${cairn_src:-$CAIRN_REPO_DEFAULT}"
+fi
+
+configure_artex_model() {
   if [ -t 0 ]; then
+    local cur prompt
+    section "ARTEX: model provider (LLM server)"
+    cur="$(env_value ARTEX_LLM_BASE_URL)"
+    prompt="Set an OpenAI-compatible model provider for ARTEX now? [y/N] "
+    [ -z "$cur" ] || prompt="ARTEX uses the model provider $cur (model: $(env_value ARTEX_LLM_MODEL)). Change the provider? [y/N] "
     while true; do
-      read -r -p "Configure an external OpenAI-compatible model server now? [y/N] " answer || answer=""
+      read -r -p "$prompt" answer || answer=""
       case "$answer" in
         y|Y|yes|YES)
           while true; do
-            if ! read -r -p "Server hostname:port or URL (e.g. http://192.168.1.10:1234/v1): " endpoint; then
+            if ! read -r -p "ARTEX model provider hostname:port or URL (e.g. http://192.168.1.10:1234/v1): " endpoint; then
               warn "no endpoint entered; configure the model later in the ARTEX UI"
               break
             fi
             if normalized="$(normalize_model_endpoint "$endpoint")"; then
               model_url="${normalized%%$'\n'*}"
               model_hostport="${normalized#*$'\n'}"
-              sed -i \
-                -e 's|^ARTEX_LLM_PROVIDER=.*|ARTEX_LLM_PROVIDER=openai|' \
-                -e "s|^ARTEX_LLM_BASE_URL=.*|ARTEX_LLM_BASE_URL=$model_url|" \
-                -e "s|^ARTEX_LLM_PRIVATE_ENDPOINTS=.*|ARTEX_LLM_PRIVATE_ENDPOINTS=$model_hostport|" \
-                "$LAB_DIR/.env"
-              ok "configured $model_url; select a model and credentials in the ARTEX UI"
+              read -r -p "Model id as reported by the server (Enter to choose in the ARTEX UI): " artex_model || artex_model=""
+              read -r -p "API key, if the server needs one (Enter to keep the current value): " artex_key || artex_key=""
+              set_env_var ARTEX_LLM_PROVIDER openai
+              set_env_var ARTEX_LLM_BASE_URL "$model_url"
+              set_env_var ARTEX_LLM_PRIVATE_ENDPOINTS "$model_hostport"
+              [ -z "$artex_model" ] || set_env_var ARTEX_LLM_MODEL "$artex_model"
+              [ -z "$artex_key" ] || set_env_var OPENAI_API_KEY "$artex_key"
+              ok "configured ARTEX for $model_url; approve its destination in the egress console"
               break
             fi
           done
           break ;;
-        ""|n|N|no|NO) info "configure a model later in the ARTEX UI"; break ;;
+        ""|n|N|no|NO) info "ARTEX model settings unchanged"; break ;;
+        *) warn "please answer yes or no" ;;
+      esac
+    done
+  elif [ -z "$(env_value ARTEX_LLM_BASE_URL)" ]; then
+    warn "no interactive terminal; configure the model in .env or the ARTEX UI"
+  fi
+}
+
+configure_cairn_model() {
+  if [ -t 0 ]; then
+    local cur prompt dflt=y
+    section "Cairn: model provider (LLM server)"
+    cur="$(env_value CAIRN_LLM_BASE_URL)"
+    prompt="Set the model provider for Cairn now? [Y/n] "
+    if [ -n "$cur" ] && [ -n "$(env_value CAIRN_LLM_MODEL)" ]; then
+      dflt=n
+      prompt="Cairn uses the model provider $cur (model: $(env_value CAIRN_LLM_MODEL)). Change the provider? [y/N] "
+    fi
+    while true; do
+      read -r -p "$prompt" answer || answer=""
+      [ -n "$answer" ] || answer="$dflt"
+      case "$answer" in
+        y|Y|yes|YES)
+          while true; do
+            if ! read -r -p "Cairn model provider hostname:port or URL (e.g. http://192.168.1.10:1234/v1): " endpoint; then
+              warn "no endpoint entered; set CAIRN_LLM_* in .env later"
+              break
+            fi
+            if normalized="$(normalize_model_endpoint "$endpoint")"; then
+              cairn_url="${normalized%%$'\n'*}"
+              read -r -p "Model id as reported by the server: " cairn_model || cairn_model=""
+              if [ -z "$cairn_model" ]; then
+                warn "no model id entered; set CAIRN_LLM_BASE_URL and CAIRN_LLM_MODEL in .env later"
+                break
+              fi
+              read -r -p "API key, if the server needs one (Enter for none): " cairn_key || cairn_key=""
+              set_env_var CAIRN_LLM_BASE_URL "$cairn_url"
+              set_env_var CAIRN_LLM_MODEL "$cairn_model"
+              [ -z "$cairn_key" ] || set_env_var CAIRN_LLM_API_KEY "$cairn_key"
+              ok "configured Cairn for $cairn_url; approve its destination in the egress console"
+              break
+            fi
+          done
+          break ;;
+        n|N|no|NO) info "set CAIRN_LLM_BASE_URL and CAIRN_LLM_MODEL in .env before starting Cairn"; break ;;
         *) warn "please answer yes or no" ;;
       esac
     done
   else
-    warn "no interactive terminal; configure the model in .env or the ARTEX UI"
+    warn "no interactive terminal; set CAIRN_LLM_BASE_URL and CAIRN_LLM_MODEL in .env"
   fi
-else
-  ok ".env already present; model settings were not changed"
+}
+
+configure_strix_model() {
+  if [ -t 0 ]; then
+    local cur prompt dflt=y
+    section "Strix: model provider (LLM server)"
+    cur="$(env_value STRIX_LLM_API_BASE)"
+    prompt="Set the model provider for Strix now? [Y/n] "
+    if [ -n "$cur" ] && [ -n "$(env_value STRIX_LLM)" ]; then
+      dflt=n
+      prompt="Strix uses the model provider $cur (model: $(env_value STRIX_LLM)). Change the provider? [y/N] "
+    fi
+    while true; do
+      read -r -p "$prompt" answer || answer=""
+      [ -n "$answer" ] || answer="$dflt"
+      case "$answer" in
+        y|Y|yes|YES)
+          while true; do
+            if ! read -r -p "Strix model provider hostname:port or URL (e.g. http://192.168.1.10:1234/v1): " endpoint; then
+              warn "no endpoint entered; set STRIX_* in .env later"
+              break
+            fi
+            if normalized="$(normalize_model_endpoint "$endpoint")"; then
+              strix_url="${normalized%%$'\n'*}"
+              read -r -p "Model id as reported by the server: " strix_model || strix_model=""
+              if [ -z "$strix_model" ]; then
+                warn "no model id entered; set STRIX_LLM in .env later"
+                break
+              fi
+              read -r -p "API key, if the server needs one (Enter for none): " strix_key || strix_key=""
+              set_env_var STRIX_LLM "openai/$strix_model"
+              set_env_var STRIX_LLM_API_BASE "$strix_url"
+              set_env_var STRIX_LLM_API_KEY "${strix_key:-lm-studio}"
+              ok "configured Strix for $strix_url; approve its destination in the egress console"
+              break
+            fi
+          done
+          break ;;
+        n|N|no|NO) info "Strix model settings unchanged"; break ;;
+        *) warn "please answer yes or no" ;;
+      esac
+    done
+  else
+    warn "no interactive terminal; set STRIX_LLM, STRIX_LLM_API_BASE and STRIX_LLM_API_KEY in .env"
+  fi
+}
+
+if has_tool artex; then configure_artex_model; fi
+if has_tool cairn; then configure_cairn_model; fi
+if has_tool strix; then configure_strix_model; fi
+if has_tool cairn && { [ -z "$(env_value CAIRN_LLM_BASE_URL)" ] || [ -z "$(env_value CAIRN_LLM_MODEL)" ]; }; then
+  die "Cairn needs CAIRN_LLM_BASE_URL and CAIRN_LLM_MODEL in $LAB_DIR/.env (or rerun without --cairn)"
+fi
+if has_tool strix && { [ -z "$(env_value STRIX_LLM)" ] || [ -z "$(env_value STRIX_LLM_API_BASE)" ]; }; then
+  die "Strix needs STRIX_LLM and STRIX_LLM_API_BASE in $LAB_DIR/.env (or rerun without --strix)"
 fi
 
 mkdir -p "$LAB_DIR/data" "$LAB_DIR/keys"
 chmod 700 "$LAB_DIR/keys"
+if has_tool cairn; then
+  mkdir -p "$LAB_DIR/data-cairn"
+  chown 1000:1000 "$LAB_DIR/data-cairn"   # uid of the "node" user in the Cairn image
+fi
+if has_tool strix; then
+  mkdir -p "$LAB_DIR/data-strix"
+fi
+
+migrate_legacy_install() {
+  # Older releases used the "artex-lab" / "artex-egress" names. Move state across
+  # and remove the old daemon, firewall table and compose project.
+  local old_unit=0 v name
+  [ -f /etc/systemd/system/artex-egressd.service ] && old_unit=1
+  if [ "$old_unit" = 0 ] && [ ! -d /etc/artex-lab ] && [ ! -d /var/lib/artex-egress ] \
+     && [ -z "$(docker volume ls -q --filter label=com.docker.compose.project=artex-lab 2>/dev/null)" ]; then
+    return 0
+  fi
+  info "migrating a previous install to the new names (pentest-cage / cage-egressd)"
+
+  systemctl disable --now artex-egressd.service 2>/dev/null || true
+  /usr/bin/python3 /opt/artex-egress/egressd.py --teardown 2>/dev/null || true
+  nft delete table inet artex_egress 2>/dev/null || true
+  nft delete table bridge artex_egress 2>/dev/null || true
+  rm -f /etc/systemd/system/artex-egressd.service
+  rm -rf /opt/artex-egress
+  systemctl daemon-reload
+
+  if [ -d /etc/artex-lab ] && [ ! -d /etc/pentest-cage ]; then
+    mv /etc/artex-lab /etc/pentest-cage
+    sed -i -e 's|/etc/artex-lab/|/etc/pentest-cage/|g' \
+           -e 's|/var/lib/artex-egress/|/var/lib/cage-egress/|g' \
+           -e 's|"artex_egress"|"cage_egress"|g' /etc/pentest-cage/egress.json
+  fi
+  if [ -d /var/lib/artex-egress ] && [ ! -d /var/lib/cage-egress ]; then
+    mv /var/lib/artex-egress /var/lib/cage-egress
+  fi
+
+  if [ -n "$(docker ps -aq --filter label=com.docker.compose.project=artex-lab 2>/dev/null)" ] \
+     || [ -n "$(docker network ls -q --filter label=com.docker.compose.project=artex-lab 2>/dev/null)" ]; then
+    info "stopping the old compose project (artex-lab)"
+    ( cd "$LAB_DIR" && COMPOSE_PROFILES="artex,cairn,strix" docker compose -p artex-lab down --remove-orphans ) \
+      || warn "could not fully stop the old compose project"
+  fi
+
+  for v in $(docker volume ls -q --filter label=com.docker.compose.project=artex-lab 2>/dev/null); do
+    name="${v#artex-lab_}"
+    if docker volume inspect "pentest-cage_$name" >/dev/null 2>&1; then
+      warn "volume pentest-cage_$name already exists; leaving $v in place"
+      continue
+    fi
+    info "copying volume $v -> pentest-cage_$name"
+    docker volume create \
+        --label com.docker.compose.project=pentest-cage \
+        --label "com.docker.compose.volume=$name" "pentest-cage_$name" >/dev/null
+    if docker run --rm -v "$v:/from:ro" -v "pentest-cage_$name:/to" alpine sh -c 'cp -a /from/. /to/'; then
+      docker volume rm "$v" >/dev/null || true
+    else
+      warn "copy of $v failed; the old volume was kept"
+    fi
+  done
+  ok "migration done"
+}
+migrate_legacy_install
 
 # ------------------------------------------------------------------- daemon
 info "installing the egress daemon"
-install -d -m 0755 /etc/artex-lab /var/lib/artex-egress /opt/artex-egress /opt/artex-egress/static
-install -m 0755 "$LAB_DIR/egress/egressd.py" /opt/artex-egress/egressd.py
-rm -f /opt/artex-egress/static/*
-install -m 0644 "$LAB_DIR"/egress/static/* /opt/artex-egress/static/
+install -d -m 0755 /etc/pentest-cage /var/lib/cage-egress /opt/cage-egress /opt/cage-egress/static
+install -m 0755 "$LAB_DIR/egress/egressd.py" /opt/cage-egress/egressd.py
+rm -f /opt/cage-egress/static/*
+install -m 0644 "$LAB_DIR"/egress/static/* /opt/cage-egress/static/
 
-if [ ! -f /etc/artex-lab/egress.json ]; then
-  install -m 0640 "$LAB_DIR/egress/config.example.json" /etc/artex-lab/egress.json
-  ok "wrote /etc/artex-lab/egress.json"
+if [ ! -f /etc/pentest-cage/egress.json ]; then
+  install -m 0640 "$LAB_DIR/egress/config.example.json" /etc/pentest-cage/egress.json
+  ok "wrote /etc/pentest-cage/egress.json"
 fi
 
-if [ ! -s /etc/artex-lab/ui-token ]; then
-  randstr 32 >/etc/artex-lab/ui-token
+if [ ! -s /etc/pentest-cage/ui-token ]; then
+  randstr 32 >/etc/pentest-cage/ui-token
 fi
-chmod 600 /etc/artex-lab/ui-token
+chmod 600 /etc/pentest-cage/ui-token
 
 # Fail early on a ruleset the kernel will not accept.
-if ! /usr/bin/python3 /opt/artex-egress/egressd.py \
-      --config /etc/artex-lab/egress.json --print-ruleset >/dev/null; then
+if ! /usr/bin/python3 /opt/cage-egress/egressd.py \
+      --config /etc/pentest-cage/egress.json --print-ruleset >/dev/null; then
   die "could not render the nftables ruleset"
 fi
 
-install -m 0644 "$LAB_DIR/egress/artex-egressd.service" /etc/systemd/system/artex-egressd.service
+install -m 0644 "$LAB_DIR/egress/cage-egressd.service" /etc/systemd/system/cage-egressd.service
 systemctl daemon-reload
-systemctl enable artex-egressd.service >/dev/null 2>&1 || warn "could not enable artex-egressd.service at boot"
-systemctl restart artex-egressd.service || true
+systemctl enable cage-egressd.service >/dev/null 2>&1 || warn "could not enable cage-egressd.service at boot"
+systemctl restart cage-egressd.service || true
 
 sleep 1
 DAEMON_OK=0
-if systemctl is-active --quiet artex-egressd.service; then
+if systemctl is-active --quiet cage-egressd.service; then
   DAEMON_OK=1
   ok "egress daemon is running"
 else
   warn "egress daemon failed to start:"
-  journalctl -u artex-egressd -n 25 --no-pager || true
+  journalctl -u cage-egressd -n 25 --no-pager || true
 fi
 
 # ------------------------------------------------------------------- ARTEX up
@@ -409,8 +686,9 @@ if [ "$DAEMON_OK" != 1 ]; then
     ARTEX_STATE="not started: egress daemon is not running"
   fi
 elif [ "$MODE" = "up" ]; then
-  info "building and starting ARTEX (compiles the frontend and Go binary; the first build takes several minutes)"
-  if ( cd "$LAB_DIR" && docker compose up -d --build ); then
+  info "building and starting: ${SELECTED//,/, } (the first build takes several minutes)"
+  if ( cd "$LAB_DIR" && COMPOSE_PROFILES="$SELECTED" docker compose up -d --build ); then
+    if has_tool artex; then
     info "waiting up to ${TOKEN_WAIT}s for ARTEX to print its setup token"
     ARTEX_STATE="started, but no setup token seen within ${TOKEN_WAIT}s"
     deadline=$(( $(date +%s) + TOKEN_WAIT ))
@@ -428,6 +706,7 @@ elif [ "$MODE" = "up" ]; then
       fi
       sleep 3
     done
+    fi
   else
     ARTEX_STATE="docker compose up failed — see the output above"
     INSTALL_FAILED=1
@@ -436,24 +715,35 @@ elif [ "$MODE" = "up" ]; then
 fi
 
 # ------------------------------------------------------------------- summary
-subnet="$(python3 -c "import json;print(', '.join(json.load(open('/etc/artex-lab/egress.json'))['sources']))" 2>/dev/null || echo 172.30.10.0/24)"
+tool_nets="$(python3 -c "import json;c=json.load(open('/etc/pentest-cage/egress.json'));print(', '.join(k+' '+v['subnet'] for k,v in c['tools'].items()))" 2>/dev/null || echo "artex 172.30.10.0/24, cairn 172.30.30.0/24")"
 
 cat <<EOF
 
   ──────────────────────────────────────────────────────────────────────
-  Cage installation summary.
+  AI-Pentest Cage installation summary.
 
-    egress daemon  $([ "$DAEMON_OK" = 1 ] && echo running || echo "NOT running — journalctl -u artex-egressd")
+    egress daemon  $([ "$DAEMON_OK" = 1 ] && echo running || echo "NOT running — journalctl -u cage-egressd")
     console        http://127.0.0.1:9099      (from the VM's desktop browser)
-    console token  /etc/artex-lab/ui-token    (only needed for non-loopback access)
+    console token  /etc/pentest-cage/ui-token    (only needed for non-loopback access)
+    tools          ${SELECTED//,/, }
+    networks       $tool_nets
+EOF
+has_tool artex && cat <<EOF
     ARTEX UI       $ARTEX_URL
     ARTEX state    $ARTEX_STATE
-    cage subnet    $subnet
-    state          /var/lib/artex-egress/state.json
-    audit log      /var/lib/artex-egress/events.jsonl
+EOF
+has_tool cairn && cat <<EOF
+    Cairn UI       http://127.0.0.1:8000
+EOF
+has_tool strix && cat <<EOF
+    Strix          docker compose exec strix strix --target <url> -n
+EOF
+cat <<EOF
+    state          /var/lib/cage-egress/state.json
+    audit log      /var/lib/cage-egress/events.jsonl
 EOF
 
-if [ -n "$SETUP_TOKEN" ]; then
+if has_tool artex && [ -n "$SETUP_TOKEN" ]; then
   cat <<EOF
 
     ARTEX setup token (one-time, for $ARTEX_URL/setup):
@@ -462,7 +752,7 @@ if [ -n "$SETUP_TOKEN" ]; then
 
     It changes every time the container restarts until a password is set.
 EOF
-elif [ "$MODE" = "up" ] && [ "$INSTALL_FAILED" = 0 ]; then
+elif has_tool artex && [ "$MODE" = "up" ] && [ "$INSTALL_FAILED" = 0 ]; then
   cat <<EOF
 
     Setup token not captured yet. Once ARTEX is up, get it with:
@@ -470,19 +760,32 @@ elif [ "$MODE" = "up" ] && [ "$INSTALL_FAILED" = 0 ]; then
 EOF
 fi
 
-cat <<EOF
-
-  Next:
-    1. Open $ARTEX_URL/setup, enter the setup token, choose a password,
-       then configure the model and credentials in the ARTEX UI.
-    2. Open http://127.0.0.1:9099 and approve the model endpoint when it
-       shows up as pending (the cage starts fully closed).
-    3. cd "$LAB_DIR" && ./verify-isolation.sh
-EOF
+echo
+echo "  Next:"
+n=1
+if has_tool artex; then
+  echo "    $n. Open $ARTEX_URL/setup, enter the setup token, choose a password,"
+  echo "       then configure the model and credentials in the ARTEX UI."
+  n=$((n+1))
+fi
+if has_tool cairn; then
+  echo "    $n. Open http://127.0.0.1:8000 and create a Cairn project."
+  n=$((n+1))
+fi
+if has_tool strix; then
+  echo "    $n. Approve ghcr.io:443 in the console (Strix pulls its sandbox image there), then run:"
+  echo "         cd \"$LAB_DIR\" && docker compose exec strix strix --target <url> -n"
+  n=$((n+1))
+fi
+echo "    $n. Open http://127.0.0.1:9099 and approve each tool's model endpoint when it"
+echo "       shows up as pending (the cage starts fully closed). Requests are labelled"
+echo "       with the tool that made them."
+n=$((n+1))
+echo "    $n. cd \"$LAB_DIR\" && ./verify-isolation.sh"
 if [ "$MODE" = "no-up" ]; then
   cat <<EOF
 
-    ARTEX was not started. Build and start it with:
+    Nothing was started. Build and start the selected tools with:
         cd "$LAB_DIR" && docker compose up -d --build
 EOF
 fi

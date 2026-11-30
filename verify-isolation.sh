@@ -33,7 +33,7 @@ expect_blocked() {
 }
 
 echo
-echo "ARTEX cage — isolation checks"
+echo "AI-Pentest Cage — isolation checks"
 echo "──────────────────────────────────────────────────────────────"
 
 if ! docker compose ps --status running --format '{{.Service}}' 2>/dev/null | grep -q '^artex$'; then
@@ -106,8 +106,8 @@ printf '  %d passed, %d failed, %d skipped\n\n' "$PASS" "$FAIL" "$SKIP"
 
 if [ "$FAIL" -gt 0 ]; then
   echo "  Something is open that should not be. Check:"
-  echo "    systemctl status artex-egressd"
-  echo "    nft list table inet artex_egress"
+  echo "    systemctl status cage-egressd"
+  echo "    nft list table inet cage_egress"
   echo
   exit 1
 fi
