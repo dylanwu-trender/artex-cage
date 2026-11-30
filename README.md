@@ -1,6 +1,6 @@
-# AI-Pentest Cage
+# PentestAI-Cage
 
-AI-Pentest Cage is a Linux tool that runs AI pentest agents (ARTEX, Cairn) behind
+PentestAI-Cage is a Linux tool that runs AI pentest agents (ARTEX, Cairn) behind
 a configurable network boundary. Every tool runs on its own subnet and is isolated
 from the others. It uses Docker, nftables and conntrack to control outbound
 traffic and provides a browser console for observing and approving destinations,
