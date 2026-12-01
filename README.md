@@ -224,6 +224,29 @@ any target in the egress console. Approvals are per destination, not per source:
 a destination approved for Cairn is also open to ARTEX, although the console
 shows which tool asked. Cairn has no lab network. The kill switch freezes it too.
 
+### Context window
+
+Cairn's Pi worker declares the model's context window on every request, and LM
+Studio (re)loads or JIT-loads the model at that size — so it overrides the size
+you set by hand in LM Studio. It is the cage's `CAIRN_LLM_CONTEXT_WINDOW`, not a
+Cairn setting: `cairn/entrypoint.sh` writes it into Pi's `models.json`
+(`contextWindow`) and Pi caps its output at `CAIRN_LLM_MAX_TOKENS`. Pi also
+withholds `maxTokens` from the prompt, so a window barely above the output cap
+leaves almost nothing for input. Set the three values in `.env`:
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `CAIRN_LLM_CONTEXT_WINDOW` | `262144` | Context window declared to the server. Matches what LM Studio reports for most models here (262144; `qwen2.5-coder-32b` only has 32768). Set it to what the model and the host's memory/KV-cache budget can hold. |
+| `CAIRN_LLM_MAX_TOKENS` | `65536` | Output cap per request (a quarter of the window). Reasoning models need it: a small cap truncates reasoning and burns a retry. |
+| `CAIRN_COMPACTION_RESERVE_TOKENS` | `16384` | Pi compacts once used > window − reserve, and the reserve is the headroom the compaction request itself uses. Keep window − max tokens above it. |
+
+On a small window (e.g. 32768 from `qwen2.5-coder-32b`), scale both down —
+`CAIRN_LLM_MAX_TOKENS` to ~8192, or leave the window unset and accept Pi's load
+size. Cairn's `dispatch.yaml` (generated into `data-cairn/`) has no context
+setting; its optional `PI_MODEL_CONTEXT_WINDOW` worker env is only read when Cairn
+injects a per-run `models.json`, and local mode reuses `~/.pi/agent` instead.
+
+
 ## Strix
 
 [Strix](https://github.com/usestrix/strix) creates its pentest sandbox through a

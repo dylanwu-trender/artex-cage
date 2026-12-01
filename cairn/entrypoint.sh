@@ -9,15 +9,21 @@ set -eu
 PI_DIR="$HOME/.pi/agent"
 mkdir -p "$PI_DIR" /data/workspaces
 
+# Pi declares the model's contextWindow to the server on every request (LM Studio
+# loads/JIT-reloads the model at that size) and withholds maxTokens from it. Its
+# context compaction only starts above contextWindow - compaction.reserveTokens,
+# so a window that leaves no room past maxTokens + reserve would spin forever.
 jq -n \
   --arg url "$CAIRN_LLM_BASE_URL" \
   --arg key "${CAIRN_LLM_API_KEY:-lm-studio}" \
   --arg model "$CAIRN_LLM_MODEL" \
-  --argjson ctx "${CAIRN_LLM_CONTEXT_WINDOW:-32768}" \
+  --argjson ctx "${CAIRN_LLM_CONTEXT_WINDOW:-262144}" \
+  --argjson max "${CAIRN_LLM_MAX_TOKENS:-65536}" \
   '{providers: {cage: {baseUrl: $url, api: "openai-completions", apiKey: $key,
-    models: [{id: $model, name: $model, contextWindow: $ctx}]}}}' >"$PI_DIR/models.json"
+    models: [{id: $model, name: $model, contextWindow: $ctx, maxTokens: $max}]}}}' >"$PI_DIR/models.json"
 jq -n --arg model "$CAIRN_LLM_MODEL" \
-  '{defaultProvider: "cage", defaultModel: $model}' >"$PI_DIR/settings.json"
+  --argjson reserve "${CAIRN_COMPACTION_RESERVE_TOKENS:-16384}" \
+  '{defaultProvider: "cage", defaultModel: $model, compaction: {reserveTokens: $reserve}}' >"$PI_DIR/settings.json"
 chmod 600 "$PI_DIR/models.json"
 
 workers="${CAIRN_MAX_WORKERS:-2}"
