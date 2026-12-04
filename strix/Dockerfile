@@ -11,4 +11,10 @@ RUN apt-get update \
 WORKDIR /data
 # Strix checks for the docker CLI before it connects to the daemon.
 COPY --from=docker:28-cli /usr/local/bin/docker /usr/local/bin/docker
+
+# The TUI copies via atotto/clipboard, which shells out to `xclip`. No X server
+# is reachable from the cage, so a real xclip would fail; this shim emits OSC 52
+# instead, letting the user's terminal put the text on their own clipboard.
+COPY xclip-osc52.sh /usr/local/bin/xclip
+RUN chmod +x /usr/local/bin/xclip
 CMD ["sleep", "infinity"]

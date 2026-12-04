@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-cage-egressd — kernel-level egress control and live traffic console for the
-AI-Pentest Cage (ARTEX, Cairn, Strix and any further tool, each on its own network).
+cage-egressd — kernel-level egress control and live traffic console for
+PentestAI-Cage (ARTEX, Cairn, Strix, CyberStrike and any further tool, each on
+its own network).
 
 How the cage works
 ------------------
@@ -60,8 +61,9 @@ DEFAULTS = {
     # "lab": true additionally lets the tool reach the lab network.
     "tools": {
         "artex": {"subnet": "172.30.10.0/24", "bridge": "artex0", "lab": True},
-        "cairn": {"subnet": "172.30.30.0/24", "bridge": "cairn0", "lab": False},
-        "strix": {"subnet": "172.30.40.0/24", "bridge": "strix0", "lab": False},
+        "cairn": {"subnet": "172.30.30.0/24", "bridge": "cairn0", "lab": True},
+        "strix": {"subnet": "172.30.40.0/24", "bridge": "strix0", "lab": True},
+        "cyberstrike": {"subnet": "172.30.50.0/24", "bridge": "cyberstrike0", "lab": True},
     },
     "lab_subnets": ["172.30.20.0/24"],
     "lab_bridges": ["lab0"],
@@ -454,6 +456,13 @@ class State:
         with self.lock:
             self.pending.pop(key, None)
 
+    def take_pending(self) -> list[dict]:
+        """Remove and return every pending record, for a bulk decision."""
+        with self.lock:
+            records = list(self.pending.values())
+            self.pending.clear()
+            return records
+
     # ---- events -------------------------------------------------------- #
     def event(self, kind: str, **fields) -> None:
         ev = {"t": iso(), "kind": kind}
@@ -824,6 +833,40 @@ class App:
                              proto=rule["proto"], note=rule["note"])
         return rule
 
+    def block_all_pending(self, ttl=0, note="") -> dict:
+        """Block every destination that is waiting for a decision.
+
+        One nft reload covers the whole batch: reconciling per destination would
+        rewrite the ruleset N times. A destination that already has a rule is
+        skipped, so the batch only acts on what is actually pending.
+        """
+        records = self.state.take_pending()
+        blocked, skipped, made = 0, 0, []
+        with self.state.lock:
+            for rec in records:
+                if self.state.find_rule(rec["dst"], rec["port"], rec["proto"]):
+                    skipped += 1
+                    continue
+                self.state.put_rule(rec["dst"], rec["port"], rec["proto"], "block", note, ttl)
+                made.append(rec)
+                blocked += 1
+        if not blocked:
+            return {"blocked": 0, "skipped": skipped, "flows": 0}
+        self._require_reconcile()
+        flows = sum(self._flush(r["dst"], r["port"], r["proto"]).get("flows") or 0 for r in made)
+        self.state.event("block_all", count=blocked, flows=flows, note=note)
+        return {"blocked": blocked, "skipped": skipped, "flows": flows}
+
+    def dismiss_all_pending(self) -> int:
+        """Drop every pending record without creating a rule.
+
+        Nothing is blocked, so an agent that retries simply shows up again.
+        """
+        gone = len(self.state.take_pending())
+        if gone:
+            self.state.event("pending_cleared", count=gone)
+        return gone
+
     def clear_rules(self) -> int:
         gone = self.state.drop_all_rules()
         if not gone:
@@ -1115,6 +1158,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/pending/clear":
                 self.app.state.resolve_pending(body["key"])
                 return self._json(200, {"cleared": True})
+            if path == "/api/pending/block_all":
+                return self._json(200, self.app.block_all_pending(
+                    int(body.get("ttl") or 0), body.get("note", "")))
+            if path == "/api/pending/clear_all":
+                return self._json(200, {"cleared": self.app.dismiss_all_pending()})
             if path == "/api/conntrack/delete":
                 ok, msg = kill_conntrack(body)
                 self.app.state.event("conntrack_kill", ok=ok, detail=msg, **{

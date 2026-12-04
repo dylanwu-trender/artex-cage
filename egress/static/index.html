@@ -26,6 +26,8 @@
     <header>
       <h2>Pending approvals</h2>
       <span class="badge" id="pendingCount">0</span>
+      <button class="btn ghost small" id="dismissAllBtn" title="Clear the list without creating any rule; whatever retries comes back">Dismiss all</button>
+      <button class="btn danger small" id="rejectAllBtn" title="Create a block rule for every waiting destination">Reject all</button>
     </header>
     <div class="list" id="pendingList"></div>
   </section>
@@ -75,7 +77,7 @@
     <h3>New rule</h3>
     <div class="field">
       <label for="fDst">Destination IP</label>
-      <input id="fDst" required placeholder="10.232.85.254" pattern="[0-9.]+">
+      <input id="fDst" required placeholder="1.2.3.4" pattern="[0-9.]+">
     </div>
     <div class="field">
       <label for="fPort">Port</label>

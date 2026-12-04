@@ -73,20 +73,23 @@ class KillSwitchTests(unittest.TestCase):
         self.assertTrue(any("kill_fwd meta ibrname" in line for line in rules))
         self.assertTrue(any("kill_out oifname @cage_bridges counter drop" in line for line in rules))
 
-    def test_tools_are_isolated_from_each_other_and_the_lab(self):
+    def test_tools_are_isolated_from_each_other_but_each_reaches_the_lab(self):
         rules = self.app.nft.render(self.app.cfg, [], False)
-        self.assertEqual(self.app.cfg["sources"], ["172.30.10.0/24", "172.30.30.0/24", "172.30.40.0/24"])
-        self.assertEqual(self.app.cfg["bridges"], ["artex0", "cairn0", "strix0"])
+        self.assertEqual(self.app.cfg["sources"],
+                         ["172.30.10.0/24", "172.30.30.0/24", "172.30.40.0/24", "172.30.50.0/24"])
+        self.assertEqual(self.app.cfg["bridges"], ["artex0", "cairn0", "strix0", "cyberstrike0"])
         first_drop = next(i for i, line in enumerate(rules)
                           if "out_chain ip saddr @srcs ip daddr @srcs counter drop" in line)
-        for name in ("artex", "cairn", "strix"):
+        for name in ("artex", "cairn", "strix", "cyberstrike"):
             accept = next(i for i, line in enumerate(rules)
                           if "ip saddr @t_%s ip daddr @t_%s accept" % (name, name) in line)
             self.assertLess(accept, first_drop)
-        self.assertTrue(any("saddr @t_artex ip daddr @labs accept" in line for line in rules))
-        self.assertFalse(any("@t_cairn ip daddr @labs accept" in line for line in rules))
-        self.assertFalse(any("@labs ip daddr @t_cairn accept" in line for line in rules))
-        for match in ("ip saddr @srcs ip daddr @labs", "ip saddr @labs ip daddr @srcs"):
+            # Every tool reaches the lab, and lab targets can call back into it.
+            self.assertTrue(any("saddr @t_%s ip daddr @labs accept" % name in line for line in rules))
+            self.assertTrue(any("@labs ip daddr @t_%s accept" % name in line for line in rules))
+        # Tools remain cut off from each other and from the lab as a whole.
+        for match in ("ip saddr @srcs ip daddr @srcs", "ip saddr @srcs ip daddr @labs",
+                      "ip saddr @labs ip daddr @srcs"):
             self.assertTrue(any("out_chain %s counter drop" % match in line for line in rules))
 
     def test_denials_are_attributed_to_the_tool(self):
@@ -108,6 +111,56 @@ class KillSwitchTests(unittest.TestCase):
         self.assertEqual(cfg["tools"]["artex"]["subnet"], "10.9.0.0/24")
         self.assertEqual(cfg["tools"]["artex"]["bridge"], "old0")
         self.assertIn("cairn", cfg["tools"])
+
+    def _pending(self, *dsts):
+        for i, dst in enumerate(dsts):
+            self.app.on_denied("deny", "172.30.10.2", dst, 443 + i, "tcp")
+        return list(self.app.state.pending.values())
+
+    def test_reject_all_blocks_every_pending_destination_in_one_reconcile(self):
+        self.app.reconcile = lambda: True
+        self.app._flush = lambda *a: {"flows": 1}
+        self._pending("203.0.113.9", "198.51.100.4", "192.0.2.7")
+        self.assertEqual(len(self.app.snapshot()["pending"]), 3)
+
+        out = self.app.block_all_pending(note="bulk")
+
+        self.assertEqual(out["blocked"], 3)
+        self.assertEqual(out["flows"], 3)
+        self.assertEqual(self.app.snapshot()["pending"], [])
+        rules = {r["dst"]: r for r in self.app.state.rules}
+        self.assertEqual(sorted(rules), ["192.0.2.7", "198.51.100.4", "203.0.113.9"])
+        self.assertTrue(all(r["action"] == "block" for r in rules.values()))
+        self.assertEqual(self.app.state.events[-1]["kind"], "block_all")
+        self.assertEqual(self.app.state.events[-1]["count"], 3)
+
+    def test_reject_all_skips_destinations_that_already_have_a_rule(self):
+        self.app.reconcile = lambda: True
+        self.app._flush = lambda *a: {"flows": 0}
+        self._pending("203.0.113.9", "198.51.100.4")
+        self.app.state.put_rule("203.0.113.9", 443, "tcp", "allow")
+
+        out = self.app.block_all_pending()
+
+        self.assertEqual(out, {"blocked": 1, "skipped": 1, "flows": 0})
+        kept = self.app.state.find_rule("203.0.113.9", 443, "tcp")
+        self.assertEqual(kept["action"], "allow")
+
+    def test_reject_all_with_nothing_pending_does_not_touch_the_ruleset(self):
+        self.app.reconcile = lambda: False
+        self.assertEqual(self.app.block_all_pending(), {"blocked": 0, "skipped": 0, "flows": 0})
+        self.assertEqual(len(self.app.state.events), 0)
+
+    def test_dismiss_all_clears_without_creating_rules(self):
+        self.app.reconcile = lambda: False
+        self._pending("203.0.113.9", "198.51.100.4")
+
+        self.assertEqual(self.app.dismiss_all_pending(), 2)
+
+        self.assertEqual(self.app.snapshot()["pending"], [])
+        self.assertEqual(self.app.state.rules, [])
+        self.assertEqual(self.app.state.events[-1]["kind"], "pending_cleared")
+        self.assertEqual(self.app.dismiss_all_pending(), 0)
 
     def test_rule_note_can_be_edited_and_all_rules_cleared(self):
         self.app.reconcile = lambda: True

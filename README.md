@@ -25,19 +25,30 @@ Use these tools only against systems you own or are explicitly authorized to tes
 - [Lab targets](#lab-targets)
 - [Cairn](#cairn)
 - [Strix](#strix)
+- [CyberStrike](#cyberstrike)
 - [Adding another tool](#adding-another-tool)
 - [Operations](#operations)
 - [Security limitations](#security-limitations)
 
 ## How it works
 
-The supplied Compose configuration creates two Docker networks:
+PentestAI-Cage is a multipurpose harness around offensive-security AI tools.
+Every tool is a peer: it gets its own Docker network and its own Compose
+profile, and `./install.sh` selects which tools run. The supplied Compose
+configuration creates one network per tool plus a shared lab network:
 
-- **Egress (`artex0`, `172.30.10.0/24`):** ARTEX and PostgreSQL. Forwarded
-  traffic from this subnet is denied by default, except for the lab network and
-  approved destinations.
-- **Lab (`lab0`, `172.30.20.0/24`):** an internal network for ARTEX and optional
-  targets. ARTEX can reach lab targets without an egress approval.
+- **ARTEX (`artex0`, `172.30.10.0/24`):** ARTEX and its PostgreSQL.
+- **Cairn (`cairn0`, `172.30.30.0/24`):** Cairn.
+- **Strix (`strix0`, `172.30.40.0/24`):** Strix and its Docker-in-Docker daemon.
+- **CyberStrike (`cyberstrike0`, `172.30.50.0/24`):** CyberStrike.
+- **Lab (`lab0`, `172.30.20.0/24`):** an internal network for deliberately
+  vulnerable targets you add. It has no gateway, so a target can never reach the
+  internet or a model server. Every tool is attached to it and reaches lab
+  targets without an egress approval.
+
+Forwarded traffic leaving any tool network is denied by default, except for the
+lab network and destinations approved in the console. The egress daemon also
+drops all traffic between tool networks, so the tools cannot reach each other.
 
 The egress daemon applies the firewall rules and serves the console on
 `127.0.0.1:9099`. ARTEX's UI is on `127.0.0.1:8787`. Both bind to the Linux
@@ -51,10 +62,11 @@ host's loopback interface.
 - Root or `sudo`; Docker Engine **28.0+**, Compose **2.33+** and buildx. The
   installer installs missing components and starts Docker, but does not remove
   conflicting packages or automatically upgrade an older installation.
-- Internet access for apt, the ARTEX checkout and image builds; available subnets
-  `172.30.10.0/24` and `172.30.20.0/24`; free loopback ports 8787, 8788 and
-  9099. The installer also installs nftables, conntrack, git, curl, Python 3,
-  ca-certificates, kmod and procps if missing.
+- Internet access for apt and image builds (tools are built straight from their
+  upstream repositories); available subnets `172.30.10.0/24`, `172.30.20.0/24`,
+  `172.30.30.0/24`, `172.30.40.0/24` and `172.30.50.0/24`; free loopback ports
+  8787, 8788, 8000, 4096 and 9099. The installer also installs nftables,
+  conntrack, git, curl, Python 3, ca-certificates, kmod and procps if missing.
 - Approximately 4 CPUs, 8 GB RAM and 20 GB disk space; a reachable model
   provider; and a browser on the Linux host or a secure tunnel to it.
 
@@ -70,15 +82,23 @@ From the checked-out project directory:
 sudo ./install.sh
 ```
 
-The installer prepares the cage, clones ARTEX, builds and starts the containers,
-and prints a summary and the first-run setup token when available. When cloning
-ARTEX, it asks for the repository URL; press Enter to use the default
-`https://github.com/BaaRai/ARTEX.git`. Non-interactive installs use the default,
-and existing ARTEX checkouts are left unchanged. This also applies to `--no-up`.
+The installer prepares the cage, builds and starts the selected containers, and
+prints a summary and the first-run setup token when available. Nothing is cloned:
+like the other tools, ARTEX is built straight from its upstream repository. The
+installer asks which ARTEX repository to build from; press Enter to use the
+default `https://github.com/LuemmelSec/ARTEX.git` (append `#branch` to pick a ref),
+and a custom choice is saved as `ARTEX_REPO` in `.env`. Non-interactive installs
+use the default.
 
 The installer can also prompt for an OpenAI-compatible model server; answering no
 leaves model setup for later. Non-interactive installs skip the model prompt.
 Existing `.env` files are preserved.
+
+`--no-up` installs the cage alone. It skips the tool selection, the model
+provider prompts and the tool repository prompts, and neither writes
+`COMPOSE_PROFILES` nor builds or starts any container. Use it to pick up a new
+daemon or config without touching an existing tool setup. Re-run without
+`--no-up` to select and configure the tools.
 
 ### Installer options
 
@@ -86,7 +106,7 @@ Existing `.env` files are preserved.
 | --- | --- |
 | `sudo ./install.sh` or `sudo ./install.sh --up` | Install prerequisites and the cage, then build and start the selected tools. Interactive runs ask which tools; non-interactive runs use `COMPOSE_PROFILES` in `.env` (ARTEX by default). |
 | `sudo ./install.sh --artex --cairn` (or `--tools artex,cairn`) | Select tools. Added to those already enabled; the choice is saved as `COMPOSE_PROFILES` in `.env`. |
-| `sudo ./install.sh --no-up` | Install prerequisites and the cage without building or starting anything. |
+| `sudo ./install.sh --no-up` | Install prerequisites and the cage only: no tool, model provider or repository prompts, and nothing is written to `COMPOSE_PROFILES` or started. |
 | `sudo ./install.sh --allow-model [HOST:PORT]` | Authorize a private model-list endpoint and recreate ARTEX; prompts if omitted. The egress daemon must be running. |
 | `sudo ./install.sh --uninstall` | Remove the daemon, state and event log, and attempt to remove firewall tables. Configuration, containers and volumes remain. |
 | `./install.sh --help` | Show the options. |
@@ -200,7 +220,8 @@ Add authorized targets to the internal `lab` network in
 ```
 
 Start it with `docker compose up -d juice-shop`. The lab network has no external
-gateway; ARTEX can reach its targets without an approval.
+gateway, so a target can never reach the internet or a model server. Every tool
+is attached to the lab network and reaches its targets without an approval.
 
 ## Cairn
 
@@ -209,7 +230,7 @@ gateway; ARTEX can reach its targets without an approval.
 repository to build from (Enter keeps the upstream default; append `#branch` to
 pick a ref) and stores a custom choice as `CAIRN_REPO` in `.env`. The firewall treats it like the
 ARTEX network (deny by default, approve destinations in the console) and
-additionally drops all traffic between it and ARTEX, PostgreSQL and the lab. It
+additionally drops all traffic between it and the other tools. It
 uses no Docker socket: Cairn's local mode runs the Pi worker CLI inside the
 container, so the container is the sandbox.
 
@@ -221,8 +242,9 @@ starts it.
 
 Open the Cairn UI on `http://127.0.0.1:8000`, then approve the model server and
 any target in the egress console. Approvals are per destination, not per source:
-a destination approved for Cairn is also open to ARTEX, although the console
-shows which tool asked. Cairn has no lab network. The kill switch freezes it too.
+a destination approved for Cairn is also open to the other tools, although the
+console shows which tool asked. Cairn reaches lab targets without an approval,
+like the other tools. The kill switch freezes it too.
 
 ### Context window
 
@@ -255,7 +277,8 @@ socket, the cage gives it a private Docker-in-Docker daemon (`strix-dind`) on it
 own `strix` network (`strix0`, `172.30.40.0/24`). The Strix CLI container shares
 that daemon's network namespace, so Strix, the daemon and every sandbox it starts
 leave the cage from one address and are covered by the same deny-by-default
-rules, isolated from the other tools and the lab. Console entries are labelled
+rules, isolated from the other tools. The lab network is attached to the daemon,
+so Strix reaches lab targets without an approval. Console entries are labelled
 `strix`.
 
 Select it with `sudo ./install.sh --strix`. The installer asks for the model
@@ -270,15 +293,77 @@ docker compose exec strix strix --target https://target.example -n
 
 Results are written to `data-strix/`.
 
+**Clipboard / copy:** the Strix TUI copies through a Go clipboard library that
+shells out to `xclip`, but no X server is reachable from inside the cage. The
+image therefore ships an `xclip` shim that emits an [OSC 52](https://terminalguide.namepad.de/seq/osc-52/)
+escape sequence instead, so the copy lands on *your* clipboard with no host
+access and the isolation stays intact. This only works when you run the TUI from
+a terminal that honours OSC 52 clipboard writes — `kitty`, `wezterm`, `foot` and
+`xterm` do; **GNOME Terminal (VTE) does not**, even on recent versions, and
+silently drops the copy. Run Strix from an OSC 52-capable terminal, e.g.:
+
+```bash
+kitty -e docker compose exec -it strix strix --target https://target.example -n
+```
+
 **Trade-off:** Docker-in-Docker needs a privileged container. Network egress is
 still controlled, but the `strix-dind` container itself is a weaker boundary than
 the other tools (which drop all capabilities). Run Strix only on a dedicated VM
 and treat a compromise of that container as a compromise of the host.
 
+## CyberStrike
+
+[CyberStrike](https://github.com/CyberStrikeus/CyberStrike) is a self-contained AI
+pentest agent that runs on its own `cyberstrike` network (`cyberstrike0`,
+`172.30.50.0/24`). Its agents run as plain processes inside the container, so it
+needs no Docker socket: the container itself is the sandbox, and it runs with all
+capabilities dropped (like Cairn, unlike Strix). The firewall treats it like the
+other tool networks — deny by default, approve destinations in the console — and
+drops all traffic between it and the other tools. It reaches lab targets without
+an approval, like the other tools. Console entries are labelled `cyberstrike`.
+
+Select it with `sudo ./install.sh --cyberstrike` (or answer yes to the prompt).
+The installer asks:
+
+- **Source and version.** Build from the published npm package
+  (`@cyberstrike-io/cyberstrike`, the default) at the **latest** release or a
+  **fixed version** you pin (e.g. `2.0.0`), or from a **git repository** you
+  provide (optionally `url#branch`). The choice is stored in `.env` as
+  `CYBERSTRIKE_SOURCE`, `CYBERSTRIKE_VERSION` and `CYBERSTRIKE_REPO`.
+- **Model endpoint and model id**, written to `.env` as `CYBERSTRIKE_LLM_BASE_URL`,
+  `CYBERSTRIKE_LLM_MODEL` and optional `CYBERSTRIKE_LLM_API_KEY`.
+
+### GUI and TUI
+
+CyberStrike runs a single web server; **both the browser GUI and the TUI share
+that one server**, so they see the same sessions and agent activity. The server
+is bound to the host's loopback at `http://127.0.0.1:4096`.
+
+- **GUI:** open `http://127.0.0.1:4096` in the VM's browser. It is
+  password-protected — CyberStrike refuses to serve without a password, so the
+  installer generates one (`CYBERSTRIKE_SERVER_PASSWORD` in `.env`, user
+  `cyberstrike`; change `CYBERSTRIKE_SERVER_USERNAME` to override).
+- **TUI:** attach a terminal to the same server:
+
+  ```bash
+  docker compose exec -it cyberstrike cyberstrike attach http://127.0.0.1:4096
+  ```
+
+As with the other tools, approvals are per destination, not per source: a
+destination approved for CyberStrike is also open to the others, although the
+console shows which tool asked. CyberStrike reaches lab targets without an
+approval, like the other tools. The kill switch freezes it too.
+
+Like Strix, the TUI copies through an `xclip`-based clipboard helper. The image
+ships the same [OSC 52](https://terminalguide.namepad.de/seq/osc-52/) shim, so
+copies land on *your* clipboard from an OSC 52-capable terminal (`kitty`,
+`wezterm`, `foot`, `xterm`) — **GNOME Terminal (VTE) silently drops them**.
+
 ## Adding another tool
 
 Each tool gets its own network, bridge and compose profile. Add a network and a
-profile-tagged service to `docker-compose.yml`, add an entry under `tools` in
+profile-tagged service to `docker-compose.yml`, attach the `lab` network to the
+service if it should reach lab targets, add an entry under `tools` in
 `/etc/pentest-cage/egress.json` (`subnet`, `bridge`, `lab`), and restart
 `cage-egressd`. Tool names then appear as badges in the console.
 

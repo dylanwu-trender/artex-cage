@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
 #
-# One-shot installer for the AI-Pentest Cage.
+# One-shot installer for PentestAI-Cage.
 #
 #   sudo ./install.sh                    # install the cage; asks which tools to set up
-#   sudo ./install.sh --artex --cairn --strix  # select tools (additive to what .env already enables)
-#   sudo ./install.sh --tools artex,cairn,strix
-#   sudo ./install.sh --no-up            # install the cage only, do not build/start anything
+#   sudo ./install.sh --artex --cairn --strix --cyberstrike  # select tools (additive to what .env already enables)
+#   sudo ./install.sh --tools artex,cairn,strix,cyberstrike
+#   sudo ./install.sh --no-up            # install the cage only: daemon, config, .env.
+#                                        # No tool prompts, no model provider prompts,
+#                                        # no repository prompts, nothing built or started.
 #   sudo ./install.sh --allow-model HOST:PORT  # allow a private model endpoint and recreate ARTEX
 #   sudo ./install.sh --uninstall
 #
-# Tools: artex, cairn, strix. Each runs on its own network and is isolated from the
+# Tools: artex, cairn, strix, cyberstrike. Each runs on its own network and is isolated from the
 # others. Without a tool switch an interactive run asks; a non-interactive run
 # uses what .env enables, or ARTEX alone on a first install.
+# --no-up never asks: it installs the cage alone and leaves COMPOSE_PROFILES alone.
 # Safe to re-run: config, token and .env are only created when missing.
 
 set -Eeuo pipefail
@@ -19,7 +22,7 @@ set -Eeuo pipefail
 export PATH="/usr/local/sbin:/usr/sbin:/sbin:${PATH:-/usr/bin:/bin}"
 
 LAB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ARTEX_REPO="https://github.com/BaaRai/ARTEX.git"
+ARTEX_REPO="https://github.com/LuemmelSec/ARTEX.git#main"
 ARTEX_URL="http://127.0.0.1:8787"
 TOKEN_WAIT="${ARTEX_TOKEN_WAIT:-300}"   # seconds to wait for ARTEX to print its setup token
 
@@ -156,11 +159,11 @@ while [ "$#" -gt 0 ]; do
     --allow-model)
       MODE="allow-model"
       if [ "$#" -gt 1 ] && [ "${2#--}" = "$2" ]; then ALLOW_ENDPOINT="$2"; shift; fi ;;
-    --artex|--cairn|--strix) TOOLS_ARG="$TOOLS_ARG ${1#--}" ;;
+    --artex|--cairn|--strix|--cyberstrike) TOOLS_ARG="$TOOLS_ARG ${1#--}" ;;
     --tools)
       [ "$#" -gt 1 ] || die "--tools needs a comma-separated list (e.g. artex,cairn)"
       TOOLS_ARG="$TOOLS_ARG ${2//,/ }"; shift ;;
-    -h|--help)   sed -n '3,15p' "$0"; exit 0 ;;
+    -h|--help)   sed -n '3,17p' "$0"; exit 0 ;;
     *)           die "unknown option: $1 (see --help)" ;;
   esac
   shift
@@ -352,7 +355,7 @@ else
 fi
 
 # ----------------------------------------------------------- tool selection
-ALL_TOOLS="artex cairn strix"
+ALL_TOOLS="artex cairn strix cyberstrike"
 TOOLS=""
 has_tool() { case " $TOOLS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 add_tool() { has_tool "$1" || TOOLS="${TOOLS:+$TOOLS }$1"; }
@@ -366,12 +369,22 @@ if [ -z "$current" ]; then
   fi
 fi
 
-if [ -n "$TOOLS_ARG" ]; then
+if [ "$MODE" = "no-up" ]; then
+  # --no-up installs the cage alone: whatever .env already enables is reported as
+  # "not installed", and COMPOSE_PROFILES is left untouched.
+  section "Cage only (--no-up)"
+  for t in $ALL_TOOLS; do
+    case " $current " in
+      *" $t "*) info "$t stays enabled in $LAB_DIR/.env, but was not installed." ;;
+    esac
+  done
+  info "no tool prompts, model provider prompts, or repository prompts under --no-up"
+elif [ -n "$TOOLS_ARG" ]; then
   for t in $TOOLS_ARG; do
     case " $ALL_TOOLS " in *" $t "*) add_tool "$t" ;; *) die "unknown tool: $t (available: $ALL_TOOLS)" ;; esac
   done
   for t in $current; do add_tool "$t"; done
-elif [ -t 0 ] && [ "$MODE" != "allow-model" ]; then
+elif [ -t 0 ]; then
   for t in $ALL_TOOLS; do
     default=n
     case " $current " in *" $t "*) default=y ;; esac
@@ -380,26 +393,33 @@ elif [ -t 0 ] && [ "$MODE" != "allow-model" ]; then
 else
   for t in $current; do add_tool "$t"; done
 fi
-[ -n "$TOOLS" ] || die "no tool selected (use --artex, --cairn and/or --strix)"
-# canonical order, comma separated, as Compose expects
 SELECTED=""
-for t in $ALL_TOOLS; do has_tool "$t" && SELECTED="${SELECTED:+$SELECTED,}$t"; done
-set_env_var COMPOSE_PROFILES "$SELECTED"
-ok "tools: ${SELECTED//,/, } (each on its own network)"
+if [ "$MODE" != "no-up" ]; then
+  [ -n "$TOOLS" ] || die "no tool selected (use --artex, --cairn, --strix and/or --cyberstrike)"
+  # canonical order, comma separated, as Compose expects
+  for t in $ALL_TOOLS; do has_tool "$t" && SELECTED="${SELECTED:+$SELECTED,}$t"; done
+  set_env_var COMPOSE_PROFILES "$SELECTED"
+  ok "tools: ${SELECTED//,/, } (each on its own network)"
+fi
 
 # ------------------------------------------------------------------- ARTEX src
-if has_tool artex; then
-  if [ ! -d "$LAB_DIR/ARTEX/.git" ]; then
-    if [ -t 0 ]; then
-      section "ARTEX: source repository"
-      read -r -p "ARTEX repository URL [$ARTEX_REPO]: " repo || die "could not read ARTEX repository"
-      ARTEX_REPO="${repo:-$ARTEX_REPO}"
-    fi
-    info "cloning $ARTEX_REPO"
-    git clone --depth 1 -- "$ARTEX_REPO" "$LAB_DIR/ARTEX"
-  else
-    ok "ARTEX checkout already present"
+# ARTEX, like Cairn, is built straight from a git URL (optionally with #branch);
+# the choice lives in .env as ARTEX_REPO and an empty value means the upstream
+# default. Nothing is cloned here: Docker builds from the git context.
+if has_tool artex && [ -t 0 ]; then
+  section "ARTEX: source repository"
+  cur_repo="$(env_value ARTEX_REPO)"
+  read -r -p "ARTEX repository URL, optionally with #branch [${cur_repo:-$ARTEX_REPO}]: " repo \
+    || die "could not read ARTEX repository"
+  if [ -n "$repo" ]; then
+    [[ "$repo" =~ ^(https?|git|ssh)://[^[:space:]]+$ || "$repo" =~ ^git@[^[:space:]]+$ ]] \
+      || die "invalid ARTEX repository URL: $repo"
+    set_env_var ARTEX_REPO "$repo"
   fi
+fi
+if has_tool artex; then
+  artex_src="$(env_value ARTEX_REPO)"
+  info "ARTEX source: ${artex_src:-$ARTEX_REPO}"
 fi
 
 # ------------------------------------------------------------------ Cairn src
@@ -420,6 +440,54 @@ fi
 if has_tool cairn; then
   cairn_src="$(env_value CAIRN_REPO)"
   info "Cairn source: ${cairn_src:-$CAIRN_REPO_DEFAULT}"
+fi
+
+# -------------------------------------------------------------- CyberStrike src
+# CyberStrike is built from either the published npm package (default; "latest"
+# or a fixed version) or a git repository. The choice lives in .env as
+# CYBERSTRIKE_SOURCE (npm|repo), CYBERSTRIKE_VERSION and CYBERSTRIKE_REPO.
+CYBERSTRIKE_NPM_PACKAGE="@cyberstrike-io/cyberstrike"
+CYBERSTRIKE_REPO_DEFAULT="https://github.com/CyberStrikeus/CyberStrike.git"
+if has_tool cyberstrike && [ -t 0 ]; then
+  section "CyberStrike: source and version"
+  cur_source="$(env_value CYBERSTRIKE_SOURCE)"
+  src_default="${cur_source:-npm}"
+  if ask_yes_no "Build CyberStrike from a git repository instead of the npm package ($CYBERSTRIKE_NPM_PACKAGE)? [$([ "$src_default" = repo ] && echo Y/n || echo y/N)]" "$([ "$src_default" = repo ] && echo y || echo n)"; then
+    cur_repo="$(env_value CYBERSTRIKE_REPO)"
+    read -r -p "CyberStrike repository URL, optionally with #branch [${cur_repo:-$CYBERSTRIKE_REPO_DEFAULT}]: " repo \
+      || die "could not read CyberStrike repository"
+    repo="${repo:-${cur_repo:-$CYBERSTRIKE_REPO_DEFAULT}}"
+    [[ "$repo" =~ ^(https?|git|ssh)://[^[:space:]]+$ || "$repo" =~ ^git@[^[:space:]]+$ ]] \
+      || die "invalid CyberStrike repository URL: $repo"
+    set_env_var CYBERSTRIKE_SOURCE repo
+    set_env_var CYBERSTRIKE_REPO "$repo"
+  else
+    cur_ver="$(env_value CYBERSTRIKE_VERSION)"
+    ver_default="${cur_ver:-latest}"
+    if ask_yes_no "Install the latest version? Answer no to pin a fixed version [$([ "$ver_default" = latest ] && echo Y/n || echo y/N)]" "$([ "$ver_default" = latest ] && echo y || echo n)"; then
+      version="latest"
+    else
+      read -r -p "CyberStrike version to pin (e.g. 2.0.0)${cur_ver:+ [$cur_ver]}: " version \
+        || die "could not read CyberStrike version"
+      version="${version:-$cur_ver}"
+      [ -n "$version" ] && [ "$version" != "latest" ] \
+        || die "enter a specific CyberStrike version (e.g. 2.0.0) or choose latest"
+      [[ "$version" =~ ^[A-Za-z0-9][A-Za-z0-9.+_-]*$ ]] \
+        || die "invalid CyberStrike version: $version"
+    fi
+    set_env_var CYBERSTRIKE_SOURCE npm
+    set_env_var CYBERSTRIKE_VERSION "$version"
+  fi
+fi
+if has_tool cyberstrike; then
+  cs_source="$(env_value CYBERSTRIKE_SOURCE)"; cs_source="${cs_source:-npm}"
+  if [ "$cs_source" = repo ]; then
+    cs_repo="$(env_value CYBERSTRIKE_REPO)"
+    info "CyberStrike source: repo ${cs_repo:-$CYBERSTRIKE_REPO_DEFAULT}"
+  else
+    cs_ver="$(env_value CYBERSTRIKE_VERSION)"
+    info "CyberStrike source: npm $CYBERSTRIKE_NPM_PACKAGE@${cs_ver:-latest}"
+  fi
 fi
 
 configure_artex_model() {
@@ -552,14 +620,73 @@ configure_strix_model() {
   fi
 }
 
+configure_cyberstrike_model() {
+  if [ -t 0 ]; then
+    local cur prompt dflt=y
+    section "CyberStrike: model provider (LLM server)"
+    cur="$(env_value CYBERSTRIKE_LLM_BASE_URL)"
+    prompt="Set the model provider for CyberStrike now? [Y/n] "
+    if [ -n "$cur" ] && [ -n "$(env_value CYBERSTRIKE_LLM_MODEL)" ]; then
+      dflt=n
+      prompt="CyberStrike uses the model provider $cur (model: $(env_value CYBERSTRIKE_LLM_MODEL)). Change the provider? [y/N] "
+    fi
+    while true; do
+      read -r -p "$prompt" answer || answer=""
+      [ -n "$answer" ] || answer="$dflt"
+      case "$answer" in
+        y|Y|yes|YES)
+          while true; do
+            if ! read -r -p "CyberStrike model provider hostname:port or URL (e.g. http://192.168.1.10:1234/v1): " endpoint; then
+              warn "no endpoint entered; set CYBERSTRIKE_LLM_* in .env later"
+              break
+            fi
+            if normalized="$(normalize_model_endpoint "$endpoint")"; then
+              cs_url="${normalized%%$'\n'*}"
+              read -r -p "Model id as reported by the server: " cs_model || cs_model=""
+              if [ -z "$cs_model" ]; then
+                warn "no model id entered; set CYBERSTRIKE_LLM_BASE_URL and CYBERSTRIKE_LLM_MODEL in .env later"
+                break
+              fi
+              read -r -p "API key, if the server needs one (Enter for none): " cs_key || cs_key=""
+              set_env_var CYBERSTRIKE_LLM_BASE_URL "$cs_url"
+              set_env_var CYBERSTRIKE_LLM_MODEL "$cs_model"
+              [ -z "$cs_key" ] || set_env_var CYBERSTRIKE_LLM_API_KEY "$cs_key"
+              ok "configured CyberStrike for $cs_url; approve its destination in the egress console"
+              break
+            fi
+          done
+          break ;;
+        n|N|no|NO) info "set CYBERSTRIKE_LLM_BASE_URL and CYBERSTRIKE_LLM_MODEL in .env before starting CyberStrike"; break ;;
+        *) warn "please answer yes or no" ;;
+      esac
+    done
+  else
+    warn "no interactive terminal; set CYBERSTRIKE_LLM_BASE_URL and CYBERSTRIKE_LLM_MODEL in .env"
+  fi
+  # The web server (GUI) refuses to run without a password; the TUI attaches to
+  # the same server. Generate one once if unset so a fresh install just works.
+  if [ -z "$(env_value CYBERSTRIKE_SERVER_PASSWORD)" ]; then
+    set_env_var CYBERSTRIKE_SERVER_PASSWORD "$(randstr 32)"
+    ok "generated a CyberStrike web password (CYBERSTRIKE_SERVER_PASSWORD in .env; user: cyberstrike)"
+  fi
+}
+
+if [ "$MODE" = "no-up" ]; then
+  : # cage only: no source checkouts, no model provider prompts
+else
 if has_tool artex; then configure_artex_model; fi
 if has_tool cairn; then configure_cairn_model; fi
 if has_tool strix; then configure_strix_model; fi
+if has_tool cyberstrike; then configure_cyberstrike_model; fi
 if has_tool cairn && { [ -z "$(env_value CAIRN_LLM_BASE_URL)" ] || [ -z "$(env_value CAIRN_LLM_MODEL)" ]; }; then
   die "Cairn needs CAIRN_LLM_BASE_URL and CAIRN_LLM_MODEL in $LAB_DIR/.env (or rerun without --cairn)"
 fi
 if has_tool strix && { [ -z "$(env_value STRIX_LLM)" ] || [ -z "$(env_value STRIX_LLM_API_BASE)" ]; }; then
   die "Strix needs STRIX_LLM and STRIX_LLM_API_BASE in $LAB_DIR/.env (or rerun without --strix)"
+fi
+if has_tool cyberstrike && { [ -z "$(env_value CYBERSTRIKE_LLM_BASE_URL)" ] || [ -z "$(env_value CYBERSTRIKE_LLM_MODEL)" ]; }; then
+  die "CyberStrike needs CYBERSTRIKE_LLM_BASE_URL and CYBERSTRIKE_LLM_MODEL in $LAB_DIR/.env (or rerun without --cyberstrike)"
+fi
 fi
 
 mkdir -p "$LAB_DIR/data" "$LAB_DIR/keys"
@@ -570,6 +697,10 @@ if has_tool cairn; then
 fi
 if has_tool strix; then
   mkdir -p "$LAB_DIR/data-strix"
+fi
+if has_tool cyberstrike; then
+  mkdir -p "$LAB_DIR/data-cyberstrike"
+  chown 1000:1000 "$LAB_DIR/data-cyberstrike"   # uid of the "node" user in the CyberStrike image
 fi
 
 migrate_legacy_install() {
@@ -604,7 +735,7 @@ migrate_legacy_install() {
   if [ -n "$(docker ps -aq --filter label=com.docker.compose.project=artex-lab 2>/dev/null)" ] \
      || [ -n "$(docker network ls -q --filter label=com.docker.compose.project=artex-lab 2>/dev/null)" ]; then
     info "stopping the old compose project (artex-lab)"
-    ( cd "$LAB_DIR" && COMPOSE_PROFILES="artex,cairn,strix" docker compose -p artex-lab down --remove-orphans ) \
+    ( cd "$LAB_DIR" && COMPOSE_PROFILES="artex,cairn,strix,cyberstrike" docker compose -p artex-lab down --remove-orphans ) \
       || warn "could not fully stop the old compose project"
   fi
 
@@ -638,6 +769,29 @@ install -m 0644 "$LAB_DIR"/egress/static/* /opt/cage-egress/static/
 if [ ! -f /etc/pentest-cage/egress.json ]; then
   install -m 0640 "$LAB_DIR/egress/config.example.json" /etc/pentest-cage/egress.json
   ok "wrote /etc/pentest-cage/egress.json"
+else
+  # Existing config is preserved, but make sure tools added in newer releases
+  # (each has a fixed subnet/bridge) are present so they get a console badge and
+  # their own firewall rules. Only adds missing keys; never edits existing ones.
+  added_tools="$(python3 - /etc/pentest-cage/egress.json "$LAB_DIR/egress/config.example.json" <<'PY'
+import json, sys
+live_path, example_path = sys.argv[1:3]
+with open(live_path, encoding="utf-8") as fh:
+    live = json.load(fh)
+with open(example_path, encoding="utf-8") as fh:
+    example = json.load(fh)
+tools = live.setdefault("tools", {})
+added = [name for name in example.get("tools", {}) if name not in tools]
+for name in added:
+    tools[name] = example["tools"][name]
+if added:
+    with open(live_path, "w", encoding="utf-8") as fh:
+        json.dump(live, fh, indent=2)
+        fh.write("\n")
+    print(" ".join(added))
+PY
+)"
+  [ -z "$added_tools" ] || ok "added tool networks to /etc/pentest-cage/egress.json: $added_tools"
 fi
 
 if [ ! -s /etc/pentest-cage/ui-token ]; then
@@ -716,16 +870,18 @@ fi
 
 # ------------------------------------------------------------------- summary
 tool_nets="$(python3 -c "import json;c=json.load(open('/etc/pentest-cage/egress.json'));print(', '.join(k+' '+v['subnet'] for k,v in c['tools'].items()))" 2>/dev/null || echo "artex 172.30.10.0/24, cairn 172.30.30.0/24")"
+tools_display="${SELECTED//,/, }"
+[ -n "$tools_display" ] || tools_display="none — cage only (--no-up)"
 
 cat <<EOF
 
   ──────────────────────────────────────────────────────────────────────
-  AI-Pentest Cage installation summary.
+  PentestAI-Cage installation summary.
 
     egress daemon  $([ "$DAEMON_OK" = 1 ] && echo running || echo "NOT running — journalctl -u cage-egressd")
     console        http://127.0.0.1:9099      (from the VM's desktop browser)
     console token  /etc/pentest-cage/ui-token    (only needed for non-loopback access)
-    tools          ${SELECTED//,/, }
+    tools          $tools_display
     networks       $tool_nets
 EOF
 has_tool artex && cat <<EOF
@@ -737,6 +893,11 @@ has_tool cairn && cat <<EOF
 EOF
 has_tool strix && cat <<EOF
     Strix          docker compose exec strix strix --target <url> -n
+EOF
+cs_user="$(env_value CYBERSTRIKE_SERVER_USERNAME)"; cs_user="${cs_user:-cyberstrike}"
+has_tool cyberstrike && cat <<EOF
+    CyberStrike    GUI http://127.0.0.1:4096  (user: $cs_user; password in .env)
+                   TUI docker compose exec -it cyberstrike cyberstrike attach http://127.0.0.1:4096
 EOF
 cat <<EOF
     state          /var/lib/cage-egress/state.json
@@ -763,6 +924,13 @@ fi
 echo
 echo "  Next:"
 n=1
+if [ "$MODE" = "no-up" ]; then
+  cat <<EOF
+    $n. Re-run without --no-up to select, configure and start the tools:
+         cd "$LAB_DIR" && sudo ./install.sh
+EOF
+  n=$((n+1))
+fi
 if has_tool artex; then
   echo "    $n. Open $ARTEX_URL/setup, enter the setup token, choose a password,"
   echo "       then configure the model and credentials in the ARTEX UI."
@@ -777,16 +945,26 @@ if has_tool strix; then
   echo "         cd \"$LAB_DIR\" && docker compose exec strix strix --target <url> -n"
   n=$((n+1))
 fi
-echo "    $n. Open http://127.0.0.1:9099 and approve each tool's model endpoint when it"
-echo "       shows up as pending (the cage starts fully closed). Requests are labelled"
-echo "       with the tool that made them."
-n=$((n+1))
-echo "    $n. cd \"$LAB_DIR\" && ./verify-isolation.sh"
+if has_tool cyberstrike; then
+  echo "    $n. Open the CyberStrike GUI at http://127.0.0.1:4096 (user: $cs_user; password in .env),"
+  echo "       or attach a TUI to the same server with:"
+  echo "         cd \"$LAB_DIR\" && docker compose exec -it cyberstrike cyberstrike attach http://127.0.0.1:4096"
+  n=$((n+1))
+fi
+if [ "$MODE" != "no-up" ]; then
+  echo "    $n. Open http://127.0.0.1:9099 and approve each tool's model endpoint when it"
+  echo "       shows up as pending (the cage starts fully closed). Requests are labelled"
+  echo "       with the tool that made them."
+  n=$((n+1))
+  echo "    $n. cd \"$LAB_DIR\" && ./verify-isolation.sh"
+fi
 if [ "$MODE" = "no-up" ]; then
   cat <<EOF
 
-    Nothing was started. Build and start the selected tools with:
-        cd "$LAB_DIR" && docker compose up -d --build
+    The cage is installed; no AI tool was set up or started.
+    Compliance profile and firewall are live, the console is in the summary above.
+    Re-run without --no-up to select and configure the tools:
+        cd "$LAB_DIR" && sudo ./install.sh
 EOF
 fi
 echo "  ──────────────────────────────────────────────────────────────────────"

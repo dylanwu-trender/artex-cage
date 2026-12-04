@@ -4,8 +4,9 @@
 
   "tools": {
     "artex": {"subnet": "172.30.10.0/24", "bridge": "artex0", "lab": true},
-    "cairn": {"subnet": "172.30.30.0/24", "bridge": "cairn0", "lab": false},
-    "strix": {"subnet": "172.30.40.0/24", "bridge": "strix0", "lab": false}
+    "cairn": {"subnet": "172.30.30.0/24", "bridge": "cairn0", "lab": true},
+    "strix": {"subnet": "172.30.40.0/24", "bridge": "strix0", "lab": true},
+    "cyberstrike": {"subnet": "172.30.50.0/24", "bridge": "cyberstrike0", "lab": true}
   },
 
   "lab_subnets": ["172.30.20.0/24"],

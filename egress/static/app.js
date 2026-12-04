@@ -120,6 +120,9 @@ function renderPending(list) {
   const box = $('pendingList');
   $('pendingCount').textContent = list.length;
   $('pendingCount').classList.toggle('hot', list.length > 0);
+  // Bulk actions only make sense once something is waiting.
+  $('dismissAllBtn').hidden = list.length === 0;
+  $('rejectAllBtn').hidden = list.length === 0;
 
   if (!list.length) {
     box.innerHTML = '<div class="empty">Nothing waiting. Every new destination shows up here.</div>';
@@ -208,6 +211,7 @@ const KIND_LABEL = {
   unblock: 'REMOVE', expire: 'EXPIRE', killswitch_on: 'KILL', killswitch_off: 'RELEASE',
   killswitch_dns_error: 'ERROR', kill_drop: 'KILLED', conntrack_kill: 'DROP',
   note: 'NOTE', rules_cleared: 'CLEARED',
+  block_all: 'BLOCK ALL', pending_cleared: 'DISMISSED',
 };
 
 const flowsCut = (ev) => (ev.flows ? ` — ${ev.flows} live flow${ev.flows === 1 ? '' : 's'} dropped` : '');
@@ -230,6 +234,10 @@ function describe(ev) {
       return `note on <b>${esc(ev.dst)}${ev.port ? ':' + esc(ev.port) : ''}</b> ${esc(ev.proto)}: ${esc(ev.note || '(cleared)')}`;
     case 'rules_cleared':
       return `all ${esc(ev.count)} rules deleted${flowsCut(ev)}`;
+    case 'block_all':
+      return `${esc(ev.count)} waiting destination${esc(ev.count) === '1' ? '' : 's'} blocked in bulk${flowsCut(ev)}`;
+    case 'pending_cleared':
+      return `${esc(ev.count)} pending destination${esc(ev.count) === '1' ? '' : 's'} dismissed — no rule created`;
     case 'killswitch_on': {
       const bits = [];
       if (ev.flows) bits.push(`${ev.flows} flow${ev.flows === 1 ? '' : 's'} cleared`);
@@ -317,6 +325,34 @@ $('pendingList').addEventListener('click', async (ev) => {
     toast(err.message, true);
   } finally {
     btn.disabled = false;
+  }
+});
+
+$('dismissAllBtn').addEventListener('click', async () => {
+  const n = snap?.pending?.length || 0;
+  if (!n) { toast('Nothing waiting'); return; }
+  if (!confirm(`Dismiss all ${n} pending destination${n === 1 ? '' : 's'}?\n\nNo rule is created — an agent that retries shows up here again.`)) return;
+  try {
+    const res = await api('/api/pending/clear_all', {});
+    toast(`Dismissed ${res.cleared}`);
+    await refresh();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+$('rejectAllBtn').addEventListener('click', async () => {
+  const n = snap?.pending?.length || 0;
+  if (!n) { toast('Nothing waiting'); return; }
+  if (!confirm(`Block all ${n} pending destination${n === 1 ? '' : 's'}?\n\nA block rule is created for each one and live flows to them are cut.`)) return;
+  try {
+    const res = await api('/api/pending/block_all', {});
+    toast(res.skipped
+      ? `Blocked ${res.blocked} (${res.skipped} already had a rule)`
+      : `Blocked ${res.blocked} destination${res.blocked === 1 ? '' : 's'}`);
+    await refresh();
+  } catch (err) {
+    toast(err.message, true);
   }
 });
 
